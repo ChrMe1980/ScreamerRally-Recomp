@@ -222,8 +222,8 @@ v     = round(127 * r.z) + 127 - oz       (round to nearest even, fistp)
 ```
 
 `ox`, `oz`: the object's scroll offsets, `round(acc) & FFh` of accumulators at instance
-+30h / +38h (floats), which grow every frame by 0.008 x the object's displacement since the
-last frame (instance +08..+10 minus +24..+2C, saved again after) rotated by the 3 x 3 float
++30h / +38h (floats), which grow every frame by `[bb7e8]` (0.002, in Arizona's gorge 0.03:
+`dynamics.md`, "Reflections") x the object's displacement since the last frame (instance +08..+10 minus +24..+2C, saved again after) rotated by the 3 x 3 float
 matrix at `82420` (presumably the camera; topic D); 0 for objects that are not scene
 instances (`[7bb8c]` without bit 40000000h). The texture (seen: index 143h, 128 x 128
 RGB565, scales 1, 1) is drawn with wrap, so u, v outside 0..255 repeat (traces show

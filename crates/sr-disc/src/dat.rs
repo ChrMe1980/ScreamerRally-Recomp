@@ -181,78 +181,113 @@ pub fn lzw_decode(input: &[u8], size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The game's LZW, packing: the counterpart of [`lzw_decode`] (starts with a clear code, ends
+/// with the end code, clears when the dictionary is full). Used to write archives like the
+/// disc's (`sr-track`'s packaged tracks) and by the tests.
+pub fn lzw_encode(data: &[u8]) -> Vec<u8> {
+    use std::collections::HashMap;
+    let mut bits: Vec<bool> = Vec::new();
+    let put = |code: usize, width: u32, bits: &mut Vec<bool>| (0..width).for_each(|i| bits.push(code >> i & 1 != 0));
+    let mut dict: HashMap<(usize, u8), usize> = HashMap::new();
+    let (mut width, mut next) = (9u32, 0x102usize);
+    put(0x100, width, &mut bits);
+    let mut cur: Option<usize> = None;
+    for &b in data {
+        let Some(c) = cur else {
+            cur = Some(b as usize);
+            continue;
+        };
+        if let Some(&n) = dict.get(&(c, b)) {
+            cur = Some(n);
+            continue;
+        }
+        put(c, width, &mut bits);
+        // The decoder defines each entry one code later (when it sees the next code's
+        // first byte), so it widens one code after the encoder's count would.
+        if next < 4096 {
+            dict.insert((c, b), next);
+            next += 1;
+            if next > 1 << width && width < 12 {
+                width += 1;
+            }
+        } else {
+            put(0x100, width, &mut bits);
+            dict.clear();
+            (width, next) = (9, 0x102);
+        }
+        cur = Some(b as usize);
+    }
+    if let Some(c) = cur {
+        put(c, width, &mut bits);
+    }
+    put(0x101, width, &mut bits);
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, &b) in bits.iter().enumerate() {
+        out[i / 8] |= (b as u8) << (i % 8);
+    }
+    out
+}
+
+/// An archive with the given entries (name, content, compress), compressed (flags 3, as on
+/// the disc) or stored (flags 0, faster to write and to read), in the order given.
+pub fn build(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut dir = Vec::new();
+    for (name, content, compress) in entries {
+        let stored = if *compress { lzw_encode(content) } else { content.to_vec() };
+        let mut rec = [0u8; 32];
+        for (i, b) in name.bytes().enumerate() {
+            rec[i] = b ^ NAME_KEY;
+        }
+        rec[name.len()] = NAME_KEY;
+        for (i, v) in [data.len() as u32, stored.len() as u32, content.len() as u32, if *compress { 3 } else { 0 }].iter().enumerate() {
+            rec[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        dir.extend_from_slice(&rec);
+        data.extend_from_slice(&stored);
+    }
+    dir.extend_from_slice(&[NAME_KEY; 32]);
+    data.extend_from_slice(&dir);
+    data.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+    data
+}
+
+/// `archive` with the given entries (name, content) added, or put in the place of the ones
+/// of the same name: every byte of the other entries stays where it is (the new contents,
+/// stored as they are, follow the old data; the directory is written again after them).
+pub fn with_entries(archive: &[u8], add: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let old = Archive::parse(archive)?;
+    let dir_size = directory_size(archive[archive.len() - 4..].try_into().unwrap());
+    let data_end = archive.len() - 4 - dir_size;
+    let mut dir = archive[data_end..data_end + old.entries.len() * RECORD].to_vec();
+    let mut out = archive[..data_end].to_vec();
+    for (name, content) in add {
+        if name.is_empty() || name.len() > 15 {
+            return format_err(format!("archive entry name {name:?} does not fit"));
+        }
+        let mut rec = [0u8; RECORD];
+        for (i, b) in name.bytes().enumerate() {
+            rec[i] = b ^ NAME_KEY;
+        }
+        rec[name.len()] = NAME_KEY;
+        for (i, v) in [out.len() as u32, content.len() as u32, content.len() as u32, 0].iter().enumerate() {
+            rec[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        match old.entries.iter().position(|e| e.name.eq_ignore_ascii_case(name)) {
+            Some(i) => dir[i * RECORD..(i + 1) * RECORD].copy_from_slice(&rec),
+            None => dir.extend_from_slice(&rec),
+        }
+        out.extend_from_slice(content);
+    }
+    dir.extend_from_slice(&[NAME_KEY; RECORD]);
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    /// An encoder matching the decoder above (the tests' counterpart of the game's packer):
-    /// starts with a clear code, ends with the end code, clears when the dictionary is full.
-    pub fn lzw_encode(data: &[u8]) -> Vec<u8> {
-        use std::collections::HashMap;
-        let mut bits: Vec<bool> = Vec::new();
-        let put = |code: usize, width: u32, bits: &mut Vec<bool>| (0..width).for_each(|i| bits.push(code >> i & 1 != 0));
-        let mut dict: HashMap<(usize, u8), usize> = HashMap::new();
-        let (mut width, mut next) = (9u32, 0x102usize);
-        put(0x100, width, &mut bits);
-        let mut cur: Option<usize> = None;
-        for &b in data {
-            let Some(c) = cur else {
-                cur = Some(b as usize);
-                continue;
-            };
-            if let Some(&n) = dict.get(&(c, b)) {
-                cur = Some(n);
-                continue;
-            }
-            put(c, width, &mut bits);
-            // The decoder defines each entry one code later (when it sees the next code's
-            // first byte), so it widens one code after the encoder's count would.
-            if next < 4096 {
-                dict.insert((c, b), next);
-                next += 1;
-                if next > 1 << width && width < 12 {
-                    width += 1;
-                }
-            } else {
-                put(0x100, width, &mut bits);
-                dict.clear();
-                (width, next) = (9, 0x102);
-            }
-            cur = Some(b as usize);
-        }
-        if let Some(c) = cur {
-            put(c, width, &mut bits);
-        }
-        put(0x101, width, &mut bits);
-        let mut out = vec![0u8; bits.len().div_ceil(8)];
-        for (i, &b) in bits.iter().enumerate() {
-            out[i / 8] |= (b as u8) << (i % 8);
-        }
-        out
-    }
-
-    /// An archive with the given entries, compressed (flags 3) or stored.
-    pub fn archive(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
-        let mut data = Vec::new();
-        let mut dir = Vec::new();
-        for (name, content, compress) in entries {
-            let stored = if *compress { lzw_encode(content) } else { content.to_vec() };
-            let mut rec = [0u8; 32];
-            for (i, b) in name.bytes().enumerate() {
-                rec[i] = b ^ NAME_KEY;
-            }
-            rec[name.len()] = NAME_KEY;
-            for (i, v) in [data.len() as u32, stored.len() as u32, content.len() as u32, if *compress { 3 } else { 0 }].iter().enumerate() {
-                rec[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
-            }
-            dir.extend_from_slice(&rec);
-            data.extend_from_slice(&stored);
-        }
-        dir.extend_from_slice(&[NAME_KEY; 32]);
-        data.extend_from_slice(&dir);
-        data.extend_from_slice(&(dir.len() as u32).to_le_bytes());
-        data
-    }
 
     #[test]
     fn lzw_round_trip() {
@@ -273,7 +308,7 @@ pub(crate) mod tests {
 
     #[test]
     fn archive_entries() {
-        let a = archive(&[("STRINGS.TXT", b"MENU\nMENU\nMENU\n", true), ("RAW.BIN", &[1, 2, 3], false)]);
+        let a = build(&[("STRINGS.TXT", b"MENU\nMENU\nMENU\n", true), ("RAW.BIN", &[1, 2, 3], false)]);
         let arc = Archive::parse(&a).unwrap();
         assert_eq!(arc.entries().len(), 2);
         let e = arc.find("strings.txt").unwrap();
@@ -288,5 +323,24 @@ pub(crate) mod tests {
         assert_eq!(names_from_tail(&a[a.len() - 4 - dir..]).unwrap(), ["STRINGS.TXT", "RAW.BIN"]);
         assert_eq!(names_from_tail(&a).unwrap(), ["STRINGS.TXT", "RAW.BIN"]);
         assert!(names_from_tail(&a[a.len() - 8..]).is_err());
+    }
+
+    #[test]
+    fn entries_added_and_replaced() {
+        let a = build(&[("AUTO1.HIC", b"one one one one one", true), ("MENUH.SPR", &[1, 2, 3], false), ("AUTO2.HIC", b"two", false)]);
+        let b = with_entries(&a, &[("AUTO6.HIC", b"six"), ("menuh.spr", &[1, 2, 3, 4, 5])]).unwrap();
+        let (old, new) = (Archive::parse(&a).unwrap(), Archive::parse(&b).unwrap());
+        assert_eq!(new.entries().len(), 4);
+        // the untouched entries: same record, same bytes at the same place
+        for n in ["AUTO1.HIC", "AUTO2.HIC"] {
+            let (x, y) = (old.find(n).unwrap(), new.find(n).unwrap());
+            assert_eq!(x, y);
+            assert_eq!(a[x.offset as usize..][..x.stored as usize], b[y.offset as usize..][..y.stored as usize]);
+        }
+        assert_eq!(new.entries()[1].name, "menuh.spr");
+        assert_eq!(new.read(new.find("MENUH.SPR").unwrap()).unwrap(), [1, 2, 3, 4, 5]);
+        assert_eq!(new.read(new.find("AUTO6.HIC").unwrap()).unwrap(), b"six");
+        assert!(with_entries(&a, &[("A_NAME_TOO_LONG.X", b"")]).is_err());
+        assert!(with_entries(&[1], &[]).is_err());
     }
 }

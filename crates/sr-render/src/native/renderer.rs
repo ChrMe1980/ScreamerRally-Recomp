@@ -71,6 +71,10 @@ const F_STAND: u32 = 128;
 /// `docs/re/native/polygons.md`: it turns the fog off for them; fogging their colour toward
 /// the night's black fog darkens instead of lighting, the headlights' beams).
 const F_NOFOG: u32 = 256;
+/// `Combine::Sunlit`: the vertex colour is a normal, lit by `ViewCb::sun`.
+const F_SUN: u32 = 512;
+/// `Material::upright`: turns about its upright axis to the eye.
+const F_UPRIGHT: u32 = 1024;
 
 const V_MIRROR: u32 = 1;
 const V_FADES: u32 = 2;
@@ -158,6 +162,10 @@ struct Xform {
     /// Dynamic instances: `FrameData::dynamic_dissolve` (x, y: the earlier and later
     /// phase, integer bits; z: t; w: `DISSOLVE_*` bits).
     dissolve: [f32; 4],
+    /// Dynamic instances: `FrameData::dynamic_env`, the share of the second picture at a
+    /// point of the model (`env . (p, 1)`), and the two pictures' animation values.
+    env: [f32; 4],
+    env_phase: [u32; 2],
 }
 
 /// `Xform::dissolve` w bits: a dissolve, the object is there at the earlier / later step.
@@ -176,6 +184,10 @@ struct ViewCb {
     fog_table: [[f32; 4]; 16],
     /// Animation clock, env phase, `V_*` flags, number of static fades given.
     misc: [u32; 4],
+    /// `FrameData::sun`: the direction and `back`, `direct`, `sky`, `ground`.
+    sun: [[f32; 4]; 4],
+    /// The viewport in target pixels: left, top, width, height.
+    vp: [f32; 4],
 }
 
 #[repr(C)]
@@ -273,6 +285,55 @@ pub struct Target<'a> {
     /// Render scale: the coverage target the view marks where it draws (R8, bound as the
     /// second render target; see `d3d.rs`), `None` otherwise.
     pub cov: Option<&'a ID3D11RenderTargetView>,
+}
+
+/// A depth-stencil buffer for a view's target ([`Target::dsv`]) that the renderer can also read:
+/// 32-bit depth, 8-bit stencil.
+pub fn create_depth(device: &ID3D11Device, w: u32, h: u32) -> Result<(ID3D11Texture2D, ID3D11DepthStencilView), String> {
+    let td = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..Default::default()
+    };
+    let (mut t, mut dsv) = (None, None);
+    unsafe {
+        device.CreateTexture2D(&td, None, Some(&mut t)).map_err(err)?;
+        let t = t.unwrap();
+        device.CreateDepthStencilView(&t, Some(&depth_view_desc(0)), Some(&mut dsv)).map_err(err)?;
+        Ok((t, dsv.unwrap()))
+    }
+}
+
+fn depth_view_desc(flags: i32) -> D3D11_DEPTH_STENCIL_VIEW_DESC {
+    D3D11_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D, Flags: flags as u32, ..Default::default() }
+}
+
+/// A target's depth and stencil read only, and as textures.
+type DepthViews = (ID3D11DepthStencilView, ID3D11ShaderResourceView, ID3D11ShaderResourceView);
+
+fn depth_views(device: &ID3D11Device, dsv: &ID3D11DepthStencilView) -> Result<DepthViews, String> {
+    unsafe {
+        let t = dsv.GetResource().map_err(err)?;
+        let mut read_only = None;
+        device.CreateDepthStencilView(&t, Some(&depth_view_desc(D3D11_DSV_READ_ONLY_DEPTH.0 | D3D11_DSV_READ_ONLY_STENCIL.0)), Some(&mut read_only)).map_err(err)?;
+        let srv = |format| -> Result<ID3D11ShaderResourceView, String> {
+            let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
+            };
+            let mut s = None;
+            device.CreateShaderResourceView(&t, Some(&d), Some(&mut s)).map_err(err)?;
+            Ok(s.unwrap())
+        };
+        Ok((read_only.unwrap(), srv(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)?, srv(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)?))
+    }
 }
 
 struct GpuMesh {
@@ -555,6 +616,8 @@ pub struct NativeRenderer {
     over_water: ID3D11DepthStencilState,
     /// Per-draw constants (`DRAW_*`).
     cb_draw: Vec<ID3D11Buffer>,
+    /// The last target's depth (by its view) to read (`look_at_depth`).
+    depth_views: Option<(ID3D11DepthStencilView, Option<DepthViews>)>,
     /// No colour written (the overlays' depth pass).
     blend_no_write: ID3D11BlendState,
     rasters: HashMap<(u8, bool), ID3D11RasterizerState>,
@@ -767,6 +830,7 @@ impl NativeRenderer {
                 test_order_far,
                 over_water,
                 cb_draw,
+                depth_views: None,
                 blend_no_write,
                 rasters: HashMap::new(),
                 samplers: HashMap::new(),
@@ -897,6 +961,12 @@ impl NativeRenderer {
             if m.combine == Combine::Replace {
                 flags |= F_REPLACE;
             }
+            if m.combine == Combine::Sunlit {
+                flags |= F_SUN;
+            }
+            if m.upright {
+                flags |= F_UPRIGHT;
+            }
             if matches!(m.transparency, Transparency::Blended(b) if b.src == BlendFactor::DstColor || b.dst == BlendFactor::SrcColor) {
                 flags |= F_NOFOG;
             }
@@ -947,7 +1017,7 @@ impl NativeRenderer {
         stats.batches = batches.len();
 
         // geometry: every mesh for instancing, then the merged statics (meshes first, so that
-        // the normals, needed up to the last vertex of a reflection material, usually stop
+        // the normals, needed up to the last vertex of a reflection (or upright) material, usually stop
         // before the statics)
         let mut verts: Vec<GpuVertex> = Vec::new();
         let mut normals: Vec<[f32; 3]> = Vec::new();
@@ -970,7 +1040,7 @@ impl NativeRenderer {
         idx.extend(g.indices.iter().map(|i| i + vbase));
         let static_ranges: Vec<StaticRange> = g.ranges.iter().map(|r| StaticRange { start: r.start + ibase, ..*r }).collect();
         stats.vertices = verts.len();
-        let normal_end = verts.iter().rposition(|v| reflective.get(v.material as usize).copied().unwrap_or(false)).map_or(0, |i| i + 1);
+        let normal_end = verts.iter().rposition(|v| scene.materials.get(v.material as usize).is_some_and(|m| m.upright || matches!(m.texgen, TexGen::Reflection { .. }))).map_or(0, |i| i + 1);
         stats.normals = normal_end;
         normals.truncate(normal_end);
         if normals.is_empty() {
@@ -1036,6 +1106,8 @@ impl NativeRenderer {
             rows: [[basis[0], basis[1], basis[2], t[0]], [basis[3], basis[4], basis[5], t[1]], [basis[6], basis[7], basis[8], t[2]]],
             extra,
             dissolve: [0.0; 4],
+            env: [0.0; 4],
+            env_phase: [frame.env_phase; 2],
         };
         let phase_bits = |p: i32| f32::from_bits(p as u32);
         let ident = Transform::IDENTITY.basis;
@@ -1052,6 +1124,10 @@ impl NativeRenderer {
                 let bits = DISSOLVE_ON | if ds.from.is_some() { DISSOLVE_FROM } else { 0 } | if ds.to.is_some() { DISSOLVE_TO } else { 0 };
                 let (from, to) = (ds.from.or(ds.to).unwrap_or(d.phase), ds.to.or(ds.from).unwrap_or(d.phase));
                 x.dissolve = [phase_bits(from), phase_bits(to), ds.t.clamp(0.0, 1.0), f32::from_bits(bits)];
+            }
+            if let Some(e) = frame.dynamic_env.get(i) {
+                x.env = prepare::env_share(e, &d.transform);
+                x.env_phase = [e.from, e.to];
             }
             xforms.push(x);
             let b = sc.meshes.get(d.mesh as usize).map_or(Sphere::default(), |m| m.bounds);
@@ -1182,6 +1258,11 @@ impl NativeRenderer {
                 if view.mirror { V_MIRROR } else { 0 } | if self.frame.fades > 0 { V_FADES } else { 0 } | if self.frame.dyn_fades { V_DYN_FADES } else { 0 },
                 self.frame.fades,
             ],
+            sun: {
+                let s = &frame.sun;
+                let v = |c: [f32; 3], w| [c[0], c[1], c[2], w];
+                [v(s.dir, s.back), v(s.direct, 0.0), v(s.sky, 0.0), v(s.ground, 0.0)]
+            },
             ..Default::default()
         };
         if let Some(f) = &view.fog {
@@ -1204,6 +1285,7 @@ impl NativeRenderer {
         }
         // NDC spans the unclipped rectangle (the clamp above only matters off-target)
         let d3d_vp = viewport_in_target(vp, target.ext, (sx, sy));
+        cb.vp = [d3d_vp.TopLeftX, d3d_vp.TopLeftY, d3d_vp.Width, d3d_vp.Height];
 
         // culling and draw list
         let mut items = std::mem::take(&mut self.items);
@@ -1410,6 +1492,8 @@ impl NativeRenderer {
         let mut cur_geo: Option<bool> = None;
         let mut cur_depth: Option<(usize, u32)> = None;
         let mut cur_cb: Option<usize> = None;
+        // the puffs look at what the opaque passes drew (`native.hlsl`, `hidden_by_wall`)
+        let mut looking = false;
         let mut stats = DrawStats { chunks_visible: self.last.chunks_visible, instances_visible: self.last.instances_visible, ..Default::default() };
         // the backing tests run before the opaque statics of pass 1 and of pass 2, and the
         // moving objects' (test 3) after every opaque static, before the opaque moving objects
@@ -1432,6 +1516,11 @@ impl NativeRenderer {
                 }
                 self.bind_world(sc);
                 (cur_batch, cur_geo, cur_depth, cur_cb) = (u32::MAX, None, None, None);
+            }
+            let look = it.dynamic && it.place > 0 && sc.batches[it.batch as usize].pass == Pass::Decal;
+            if look != looking {
+                self.look_at_depth(target, look);
+                looking = look;
             }
             if it.batch != cur_batch {
                 let key = sc.batches[it.batch as usize];
@@ -1529,6 +1618,9 @@ impl NativeRenderer {
                 stats.triangles += (it.count / 3) as u64 * it.inst_count as u64;
             }
         }
+        if looking {
+            self.look_at_depth(target, false);
+        }
         // tests not run yet (no opaque statics or moving objects after them): now, for their
         // results
         while next_test <= 3 {
@@ -1543,6 +1635,26 @@ impl NativeRenderer {
         self.visible_chunks = vis;
         self.dyn_draws = dyn_draws;
         Ok(())
+    }
+
+    /// `on`: the view's depth and stencil for the pixel shader to read, and not to be written;
+    /// off: as before. (Nothing when the target's depth cannot be read.)
+    fn look_at_depth(&mut self, target: &Target, on: bool) {
+        if self.depth_views.as_ref().is_none_or(|v| v.0 != *target.dsv) {
+            self.depth_views = Some((target.dsv.clone(), depth_views(&self.device, target.dsv).ok()));
+        }
+        let Some((_, Some((read_only, depth, stencil)))) = &self.depth_views else { return };
+        let colour = [Some(target.rtv.clone()), target.cov.cloned()];
+        let colour = &colour[..1 + target.cov.is_some() as usize];
+        unsafe {
+            if on {
+                self.ctx.OMSetRenderTargets(Some(colour), read_only);
+                self.ctx.PSSetShaderResources(9, Some(&[Some(depth.clone()), Some(stencil.clone())]));
+            } else {
+                self.ctx.PSSetShaderResources(9, Some(&[None, None]));
+                self.ctx.OMSetRenderTargets(Some(colour), target.dsv);
+            }
+        }
     }
 
     /// Backing test `level` (1, 2: statics; 3: moving objects), then the view's render

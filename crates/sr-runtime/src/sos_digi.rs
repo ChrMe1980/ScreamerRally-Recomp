@@ -37,6 +37,7 @@ pub mod rec {
     pub const CHANNELS: u32 = 0x3c; // 1 or 2
     pub const FORMAT: u32 = 0x40; // 8000h = unsigned samples (game sets it unless told otherwise)
     pub const PAN: u32 = 0x44; // 0..FFFFh, 8000h = center
+    pub const BASE: u32 = 0xa8; // the sound list's own volume, 0..7FFFh (a sound in the world: at distance 0)
 }
 
 /// Convert sample data to interleaved floats.
@@ -63,6 +64,11 @@ struct Voice {
     vpos: std::cell::Cell<f64>,
     vlast: std::cell::Cell<std::time::Duration>,
     frames: u64,
+    /// The sample's own loudness (root mean square, 1 = full scale).
+    rms: f32,
+    /// What the balance of a race makes of the game's volume (`balance`).
+    gain: f32,
+    stopped: bool,
 }
 
 impl Voice {
@@ -84,7 +90,7 @@ impl Voice {
     }
     fn playing_virtual(&self) -> bool {
         self.advance();
-        self.field(rec::LOOPS) == u32::MAX || (self.vpos.get() as u64) < self.frames
+        !self.stopped && (self.field(rec::LOOPS) == u32::MAX || (self.vpos.get() as u64) < self.frames)
     }
 }
 
@@ -92,8 +98,8 @@ pub struct Digi {
     audio: Option<sr_audio::Audio>,
     voices: Vec<Option<Voice>>,
     master: u32,
-    /// Sample data converted to float, by (data address, size).
-    cache: std::collections::HashMap<(u32, u32, u32, bool, u64), Arc<Vec<f32>>>,
+    /// Sample data converted to float and its loudness, by (data address, size).
+    cache: std::collections::HashMap<(u32, u32, u32, bool, u64), (Arc<Vec<f32>>, f32)>,
     pub starts: u64,
     logged: u32,
 }
@@ -121,7 +127,7 @@ impl Digi {
         let pan = (v.field(rec::PAN) & 0xffff) as f32;
         let pl = ((65535.0 - pan) / 32768.0).min(1.0);
         let pr = (pan / 32768.0).min(1.0);
-        (l * pl, r * pr)
+        (l * pl * v.gain, r * pr * v.gain)
     }
 
     fn update(&self, h: usize) {
@@ -217,7 +223,7 @@ pub fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     };
     let mut record = [0u8; 0xf0];
     record.copy_from_slice(unsafe { mem::slice(src, 0xf0) });
-    let mut v = Voice { record, audio_id: 0, vpos: Default::default(), vlast: std::cell::Cell::new(crate::time::uptime()), frames: 0 };
+    let mut v = Voice { record, audio_id: 0, vpos: Default::default(), vlast: std::cell::Cell::new(crate::time::uptime()), frames: 0, rms: 0.0, gain: 1.0, stopped: false };
     v.set_field(rec::CURRENT, v.field(rec::DATA));
     v.set_field(rec::HANDLE, h as u32);
     let (data, size, rate) = (v.field(rec::DATA), v.field(rec::SIZE), v.field(rec::RATE));
@@ -233,12 +239,21 @@ pub fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
         let head = if data != 0 && size > 0 { unsafe { mem::slice(data, size.min(16)) }.to_vec() } else { Vec::new() };
         crate::info!("sosDIGIStartSample -> {h}: record [{}] +a8={:x} data {:02x?}", words.join(" "), v.field(0xa8), head);
     }
-    if let Some(a) = &d.audio {
-        if data != 0 && size > 0 && size < 64 << 20 {
-            // the game may load another sample at the same address: key on the bytes too
-            let bytes = unsafe { mem::slice(data, size) };
-            let key = (data, size, bits, unsigned, fnv(bytes));
-            let pcm = d.cache.entry(key).or_insert_with(|| Arc::new(decode(bytes, bits, unsigned))).clone();
+    if data != 0 && size > 0 && size < 64 << 20 {
+        // the game may load another sample at the same address: key on the bytes too
+        let bytes = unsafe { mem::slice(data, size) };
+        let key = (data, size, bits, unsigned, fnv(bytes));
+        let (pcm, rms) = d
+            .cache
+            .entry(key)
+            .or_insert_with(|| {
+                let pcm = decode(bytes, bits, unsigned);
+                let rms = (pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len().max(1) as f32).sqrt();
+                (Arc::new(pcm), rms)
+            })
+            .clone();
+        v.rms = rms;
+        if let Some(a) = &d.audio {
             if loops != 0 && loops != u32::MAX {
                 crate::debug!("sample {:#x}: loop count {loops} played once", v.field(rec::ID));
             }
@@ -265,6 +280,61 @@ pub fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     HookResult::Return(0)
 }
 
+/// How loud the player's own engine is at distance 0 (root mean square, 1 = full scale).
+const OWN_ENGINE: f32 = 0.42;
+/// The other cars' engines and the sounds along the track (crowds, ...), against the game's own.
+const OTHER_ENGINES: f32 = 0.375;
+const TRACK_SOUNDS: f32 = 0.45;
+
+/// The balance of a race: the player's engine stands out.
+///
+/// The game plays a sound in the world at `list volume x (1 - distance / 50000)^2` of the camera
+/// (`ba618`), so a car 10 m away is as loud as the player's own, five of them drown it, and the
+/// list's volumes make some cars half as loud as others to the one who drives them. Here the
+/// player's engine has one loudness whatever the car, and the rest steps back. No louder than that,
+/// or the music is lost in it (the CD's pieces are at about 0.17).
+fn balance(source: Source, rms: f32, base: u32) -> f32 {
+    match source {
+        Source::Own => (OWN_ENGINE / (rms * (base & 0x7fff) as f32 / 32767.0).max(1e-3)).clamp(0.75, 4.0),
+        Source::OtherCar => OTHER_ENGINES,
+        Source::Track => TRACK_SOUNDS,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Source {
+    Own,
+    OtherCar,
+    Track,
+}
+
+/// The cars' engines are the channels 0-5 (the car's number), the sounds along the track start
+/// at 9 (`35ecd`). In a split screen race both cars are a player's.
+fn source(channel: u32, player: u32, two_players: bool) -> Source {
+    match channel {
+        c if c == player || (two_players && c < 2) => Source::Own,
+        0..=5 => Source::OtherCar,
+        _ => Source::Track,
+    }
+}
+
+/// `ba618(sound object, &{channel, position, ...})`: places a sound in the world. The channel's
+/// voice handle is at +6164h.
+fn place_sound(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let channel = unsafe { mem::rd32(f.edx) };
+    if channel < 64 {
+        let player = unsafe { mem::rd32(m.img.link(PLAYER_CAR)) };
+        let two = unsafe { mem::rd32(m.img.link(RACE_FLAGS)) } & 0x40 != 0;
+        let h = unsafe { mem::rd32(f.eax + 0x6164 + channel * 4) } as usize;
+        if let Some(v) = m.digi.voices.get_mut(h).and_then(|v| v.as_mut()) {
+            v.gain = balance(source(channel, player, two), v.rms, v.field(rec::BASE));
+        }
+    }
+    HookResult::Resume(tramp)
+}
+const PLAYER_CAR: u32 = 0x131494;
+const RACE_FLAGS: u32 = 0x1436dc;
+
 /// `d8a4b sosDIGIStopSample(driver, handle)`.
 pub fn stop_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     if crate::interp::in_extra_draw() {
@@ -276,6 +346,10 @@ pub fn stop_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
         Some(h) => {
             if let (Some(v), Some(a)) = (&d.voices[h], &d.audio) {
                 a.stop(v.audio_id);
+            }
+            // (deterministic mode counts by itself: a stopped loop was taken for playing)
+            if let Some(v) = d.voices[h].as_mut() {
+                v.stopped = true;
             }
             SOS_NO_ERROR
         }
@@ -328,11 +402,34 @@ pub fn voice_field(m: &mut Machine, f: &mut HookFrame, arg: u32) -> HookResult {
     HookResult::Return(0)
 }
 
+fn log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SR_SOUND_LOG").is_some())
+}
+
+/// `SR_SOUND_LOG=1` (diagnostics): what plays at a race's frame, per voice its id, volume
+/// (left, right, of 7FFFh), pan, rate, and how loud it comes out (its samples' level x gain,
+/// in thousandths of full scale).
+pub fn log(m: &Machine) {
+    let frame = m.glide.as_ref().map_or(0, |g| g.frames);
+    if !log_on() || frame % 8 != 0 {
+        return;
+    }
+    let mut s = String::new();
+    for h in (0..VOICES).filter(|&h| m.digi.playing(h)) {
+        let Some(v) = &m.digi.voices[h] else { continue };
+        let (vol, (l, r)) = (v.field(rec::VOLUME), m.digi.gains(v));
+        s += &format!(" | {:x} vol {} {} pan {:x} rate {} loud {:.1} {:.1}", v.field(rec::ID), vol >> 16, vol & 0xffff, v.field(rec::PAN), v.field(rec::RATE), 1000.0 * v.rms * l, 1000.0 * v.rms * r);
+    }
+    crate::info!("sound log {frame} master {}{s}", m.digi.master);
+}
+
 /// Install the digital API replacement (link addresses of `STRT3FX.EXE`).
 pub fn install(m: &mut Machine) -> Result<(), String> {
     const P5: &[u8] = &[0x53, 0x51, 0x56, 0x57, 0x55]; // push ebx, ecx, esi, edi, ebp
     const P5D: &[u8] = &[0x53, 0x51, 0x52, 0x56, 0x57]; // push ebx, ecx, edx, esi, edi
     const P6: &[u8] = &[0x51, 0x56, 0x57, 0x55, 0x89, 0xe5]; // push ecx, esi, edi, ebp; mov ebp, esp
+    m.install_observer("sound in the world", 0xba618, place_sound)?;
     m.install_hook_arg("sosDIGIInitSystem", 0xd6c89, P5, ok, 0)?;
     m.install_hook_arg("sosDIGIUnInitSystem", 0xd6ce5, P5D, ok, 1)?;
     m.install_hook_arg("sosDIGIUnInitDriver", 0xd74b3, P6, ok, 2)?;
@@ -359,4 +456,28 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_hook_arg("sosDIGISetSampleRate", 0xd8586, P6, voice_field, rec::RATE)?;
     m.install_hook_arg("sosDIGIGetSampleRate", 0xd860c, P5, voice_field, rec::RATE | 0x8000_0000)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_players_engine_stands_out() {
+        // the samples' loudness and the list's volume, as measured in a race
+        for (rms, base) in [(0.684, 16500), (0.485, 11300), (0.608, 15000), (0.764, 24000), (0.885, 13500)] {
+            let engine = |s| rms * base as f32 / 32767.0 * balance(s, rms, base);
+            assert!((engine(Source::Own) - OWN_ENGINE).abs() < 0.01, "{}", engine(Source::Own));
+            assert!(engine(Source::OtherCar) < 0.6 * OWN_ENGINE);
+        }
+        assert_eq!(balance(Source::Own, 0.0, 0), 4.0); // silence stays finite
+    }
+
+    #[test]
+    fn whose_sound_it_is() {
+        assert_eq!(source(0, 5, false), Source::OtherCar);
+        assert_eq!(source(5, 5, false), Source::Own);
+        assert_eq!((source(0, 0, true), source(1, 0, true)), (Source::Own, Source::Own));
+        assert_eq!(source(9, 0, false), Source::Track);
+    }
 }

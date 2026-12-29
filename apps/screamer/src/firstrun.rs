@@ -21,6 +21,8 @@ use crate::settings::Settings;
 /// The executable on the CD, and in an installed game's folder.
 const CD_EXE: &str = "START0\\STRT3FX.EXE";
 const EXE: &str = "STRT3FX.EXE";
+/// The CD's executable, the same on the Italian and the English disc: it runs only with its CD.
+const CD_EXE_SHA256: &str = "9eac6e12ab309389bdda019cfa695bfbbc791fbda1a4634464a444fce35165d1";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -73,7 +75,10 @@ fn validate_image(path: &Path) -> Result<Found, String> {
 fn validate_folder(dir: &Path) -> Result<Found, String> {
     let exe = std::fs::read(dir.join(EXE)).map_err(|e| format!("{EXE}: {e}"))?;
     known_exe(&exe, EXE)?;
-    for sub in ["DATA", "GFX"] {
+    if sr_disc::sha256::hex(&sr_disc::sha256::sha256(&exe)) == CD_EXE_SHA256 {
+        return Err("this installed game asks for its CD. Choose the folder with an image of the CD instead (.mds, .cue or .iso)".into());
+    }
+    for sub in ["DATA", "GFX", "TABS"] {
         if !dir.join(sub).is_dir() {
             return Err(format!("the {sub} folder is missing next to {EXE}"));
         }

@@ -199,7 +199,8 @@ by palette contents.
 * **Reflection**: mode-5 polygons (material type A0h: car windows) draw material 0 of the
   `env` library (record 323 on China, 128x128 RGB565, wrapped), not the 128x128 sky texture
   each car library carries for its own A0h material (records 234, 272, 277, 316): in a race
-  every mode-5 bind was of record 323 (material path check).
+  every mode-5 bind was of record 323 (material path check). What the maps show, per track:
+  `../track/gfx.md`, "ENVPn02.DAT".
 * **Colour-keyed**: type 40h (mode 1, chroma key on, value = record +14h).
 * **Alpha**: type 100h (ARGB4444, mode 6: car glass and overlays) and 120h (mode 7: smoke
   215-218, dust 219, spray 220-224 by appearance; colours baked per track).

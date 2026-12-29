@@ -127,6 +127,15 @@ fn install_game_detail(m: &mut Machine) {
     if let Err(e) = m.install_observer("game detail level (forced high), race condition", TRACK_LOADER, |m, f, tramp| {
         // the race's condition (day, night, fog) as the setting asks (`crate::conditions`)
         crate::conditions::at_track_loader(m, f);
+        // the track editor: a load (edx = 1), not a restart
+        if f.edx != 0 {
+            crate::japan::track_loading(m);
+            crate::drivers::track_loading(m);
+            crate::trackedit::track_loading();
+            crate::puffs::track_loading(m);
+            crate::bridges::track_loading();
+            crate::tunnels::track_loading();
+        }
         let at = m.img.link(RACE_DETAIL);
         let (race, menu) = unsafe { (mem::rd32(at), mem::rd32(m.img.link(MENU_DETAIL))) };
         if race != HIGH {

@@ -12,6 +12,20 @@
 //! srtool crt-pack <ShaderGlass checkout> [out.pak [category,...]]  the CRT shader library pack
 //!                                       (crt-shaders.pak; the package: category crt)
 //! srtool crt-list <pack> [filter]       presets of a pack (with parameters when one matches)
+//! srtool track sample <out.srts> [n|eight]    the sample track (sr-track) as a scene file (variant n, or the figure of eight with a bridge)
+//! srtool track info <scene.srts>        what a scene holds
+//! srtool track build <scene.srts> <game> <out dir> [slot [template]]
+//!                                       the game's files of a scene (docs/06-track-editor.md) as
+//!                                       track <slot> (8: Rally Japan's place), what the scene does not
+//!                                       bring from track <template> (3: China);
+//!                                       <game>: the CD image or the game's folder
+//! srtool track pack <in.srts> <out.srts> [<game> [slot [template]]]
+//!                                       a scene as the game's `tracks` folder holds it (sr_track::pack);
+//!                                       with <game>: only if both build the same files, and with
+//!                                       what can be seen from where on the road (sr_track::sight)
+//! srtool track seen <scene.srts> <game> <out.txt> [slot [template]]
+//!                                       that table as text (sr_track::sight::Table::text)
+//! srtool track send <scene.srts> [port] send a scene to the editor game (--track-editor)
 //! ```
 
 use std::collections::BTreeMap;
@@ -113,6 +127,182 @@ fn cmd_dat(path: &str, archive: &str, entry: Option<(&str, &str)>) -> Res {
             std::fs::write(out, &bytes)?;
             println!("{} ({} bytes) -> {out}", e.name, bytes.len());
         }
+    }
+    Ok(())
+}
+
+/// A file of the user's game: from a CD image (`.mds`, `.cue`, `.iso`) or a game folder.
+fn game_file(game: &str, path: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let p = Path::new(game);
+    if p.is_dir() {
+        let f = path.split('\\').fold(p.to_path_buf(), |a, part| a.join(part));
+        return Ok(std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?);
+    }
+    let disc = Disc::open(game)?;
+    let fs = disc.filesystem()?;
+    let e = fs.lookup(path)?.ok_or_else(|| format!("{path} is not on this disc"))?;
+    Ok(fs.read_file(&e)?)
+}
+
+/// What a track build takes from the user's game: the files of original track `template`.
+fn track_templates(game: &str, template: u32) -> Result<sr_track::compile::Templates, Box<dyn std::error::Error>> {
+    let mut files = std::collections::HashMap::new();
+    let mut names = vec![format!("GFX\\MAP{template}2.DAT"), format!("DATA\\MAP{template}.DAT")];
+    for c in 0..2 {
+        for k in 1..=2 {
+            names.push(format!("GFX\\ENVP{template}{c}{k}.DAT"));
+        }
+    }
+    for (i, n) in names.into_iter().enumerate() {
+        match game_file(game, &n) {
+            Ok(d) => {
+                files.insert(n, d);
+            }
+            // the environment maps are optional (the DOS game folder has only the 3dfx ones)
+            Err(e) if i < 2 => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let mut templates = sr_track::compile::Templates::new(template, files);
+    for other in sr_track::compile::Templates::bits_tracks(template) {
+        // not part of the built files: the game reads them by itself
+        let added = game_file(game, &format!("GFX\\MAP{other}2.DAT")).map_err(|e| e.to_string()).and_then(|d| templates.add_bits(other, &d));
+        if let Err(e) = added {
+            println!("warning: {e}");
+        }
+    }
+    Ok(templates)
+}
+
+/// A number given on the command line, or `default`.
+fn number(args: &[&str], i: usize, default: u32) -> Result<u32, std::num::ParseIntError> {
+    args.get(i).map_or(Ok(default), |v| v.parse())
+}
+
+/// Pack a scene for the game's `tracks` folder. With the game at hand both scenes are built, and
+/// the packed one is written only when every file and everything beside them is the same.
+fn cmd_track_pack(from: &str, to: &str, rest: &[&str]) -> Res {
+    use sr_track::scene::Scene;
+    let raw = std::fs::read(from)?;
+    let time = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let t = std::time::Instant::now();
+    let mut scene = Scene::parse(&raw)?;
+    if let Some(game) = rest.first() {
+        // what can be seen from where goes with it (sr_track::sight)
+        let (slot, template) = (number(rest, 1, 8)?, number(rest, 2, 3)?);
+        let build = sr_track::compile::build(&scene, &mut Default::default(), &track_templates(game, template)?, slot)?;
+        let table = build.sight.as_ref().ok_or("no table of what can be seen")?;
+        let t = std::time::Instant::now();
+        let (kept, threads) = (table.get().is_some(), std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1)));
+        let sight = table.find(threads, &|| {}).ok_or("the search for what can be seen was stopped")?;
+        let bytes = sight.to_bytes();
+        println!("what can be seen from {} places: {} ({} bytes)", sight.places.len(), if kept { "in the scene already".to_string() } else { format!("found in {:.1} s", time(t) / 1000.0) }, bytes.len());
+        scene.sight = Some(bytes);
+    }
+    let packed = sr_track::pack::pack(&scene)?;
+    println!("{from}: {} bytes, packed {} bytes ({:.0} %) in {:.0} ms", raw.len(), packed.len(), packed.len() as f64 * 100.0 / raw.len() as f64, time(t));
+    let again = Scene::parse(&packed)?;
+    println!("  {} textures converted, {} in full colours", again.converted.len(), again.textures.len());
+    if let Some(game) = rest.first() {
+        let (slot, template) = (number(rest, 1, 8)?, number(rest, 2, 3)?);
+        // each its own templates: a build unpacks them at its first use
+        let build = |what: &str, bytes: &[u8]| -> Result<sr_track::compile::Build, Box<dyn std::error::Error>> {
+            let templates = track_templates(game, template)?;
+            let t = std::time::Instant::now();
+            let scene = Scene::parse(bytes)?;
+            let read = time(t);
+            let build = sr_track::compile::build(&scene, &mut Default::default(), &templates, slot)?;
+            println!("  {what}: read in {read:.0} ms, built in {:.0} ms", time(t) - read);
+            Ok(build)
+        };
+        let (a, b) = (build("the scene", &raw)?, build("the packed one", &packed)?);
+        if let Some(what) = a.difference(&b) {
+            return Err(format!("the packed scene does not build the same track ({what}): not written").into());
+        }
+        let bytes: usize = a.files.iter().map(|(_, d)| d.len()).sum();
+        println!("  both build the same {} files ({bytes} bytes), sky, dust and areas: {}", a.files.len(), a.summary);
+    }
+    std::fs::write(to, &packed)?;
+    println!("-> {to}");
+    Ok(())
+}
+
+/// What can be seen from where on a track (`sr_track::sight::Table::text`).
+fn cmd_track_seen(from: &str, game: &str, to: &str, rest: &[&str]) -> Res {
+    let scene = sr_track::scene::Scene::parse(&std::fs::read(from)?)?;
+    let build = sr_track::compile::build(&scene, &mut Default::default(), &track_templates(game, number(rest, 1, 3)?)?, number(rest, 0, 8)?)?;
+    let table = build.sight.as_ref().ok_or("no table of what can be seen")?;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1));
+    let sight = table.find(threads, &|| {}).ok_or("the search for what can be seen was stopped")?;
+    std::fs::write(to, table.text(&sight))?;
+    println!("-> {to}: {} objects, {} places", sight.objects, sight.places.len());
+    Ok(())
+}
+
+fn cmd_track(args: &[&str]) -> Res {
+    use sr_track::scene::Scene;
+    match args {
+        ["sample", out, rest @ ..] => {
+            let s = match rest.first().map(|v| v.as_ref()) {
+                Some("eight") => sr_track::sample::figure_eight(),
+                v => sr_track::sample::ring_variant(v.map_or(Ok(0), |v| v.parse())?),
+            };
+            std::fs::write(out, s.to_bytes())?;
+            println!("sample track -> {out}");
+        }
+        ["info", path] => {
+            let s = Scene::parse(&std::fs::read(path)?)?;
+            println!("{}: {:?}", path, s.meta.get("name").unwrap_or("(no name)"));
+            println!("  {} textures and {} converted ones, {} materials, {} meshes, {} nodes, {} curves, {} locators", s.textures.len(), s.converted.len(), s.materials.len(), s.meshes.len(), s.nodes.len(), s.curves.len(), s.locators.len());
+            let faces: usize = s.meshes.iter().map(|m| m.face_sizes.len()).sum();
+            println!("  {faces} faces");
+            let mut roles: BTreeMap<String, usize> = BTreeMap::new();
+            for n in &s.nodes {
+                *roles.entry(format!("{:?}", n.role)).or_default() += 1;
+            }
+            println!("  nodes by role: {roles:?}");
+        }
+        ["build", scene, game, out, rest @ ..] => {
+            let (slot, template) = (number(rest, 0, 8)?, number(rest, 1, 3)?);
+            let s = Scene::parse(&std::fs::read(scene)?)?;
+            let templates = track_templates(game, template)?;
+            let t0 = std::time::Instant::now();
+            let build = sr_track::compile::build(&s, &mut Default::default(), &templates, slot)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            for w in &build.warnings {
+                println!("warning: {w}");
+            }
+            let n = build.write_to(Path::new(out))?;
+            println!("{} ({ms:.0} ms): {n} files -> {out}", build.summary);
+        }
+        ["pack", from, to, rest @ ..] => cmd_track_pack(from, to, rest)?,
+        ["seen", from, game, to, rest @ ..] => cmd_track_seen(from, game, to, rest)?,
+        ["send", scene, rest @ ..] => {
+            use sr_track::link::{Kind, Message, read_message, write_message};
+            let port: u16 = rest.first().map_or(Ok(sr_track::link::DEFAULT_PORT), |v| v.parse())?;
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+            s.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+            write_message(&mut s, &Message::text(Kind::Hello, "client=srtool\nprotocol=1"))?;
+            let hello = read_message(&mut s)?;
+            println!("server: {}", hello.as_props().get("server").unwrap_or("?"));
+            let t0 = std::time::Instant::now();
+            write_message(&mut s, &Message { kind: Kind::Scene, payload: std::fs::read(scene)? })?;
+            loop {
+                let m = read_message(&mut s)?;
+                match m.kind {
+                    Kind::Log => println!("log: {}", String::from_utf8_lossy(&m.payload)),
+                    Kind::Status => {
+                        let p = m.as_props();
+                        println!("{:6.0} ms  {}", t0.elapsed().as_secs_f64() * 1000.0, p.to_text().replace('\n', "  "));
+                        if matches!(p.get("state"), Some("ready" | "error")) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => return Err("usage: srtool track sample <out.srts> | info <scene.srts> | build <scene.srts> <game> <out dir> [slot [template]] | pack <in.srts> <out.srts> [<game> [slot [template]]] | seen <scene.srts> <game> <out.txt> [slot [template]] | send <scene.srts> [port]".into()),
     }
     Ok(())
 }
@@ -248,6 +438,7 @@ fn main() -> ExitCode {
         ["crt-pack", r, o, c] => cmd_crt_pack(r, Some(o), &c.split(',').collect::<Vec<_>>()),
         ["crt-list", p] => cmd_crt_list(p, None),
         ["crt-list", p, f] => cmd_crt_list(p, Some(f)),
+        ["track", rest @ ..] => cmd_track(rest),
         _ => {
             eprintln!("usage: srtool disc|ls|extract|raw|dat|le|hash|dis|crt-pack|crt-list ... (see source header)");
             return ExitCode::from(2);

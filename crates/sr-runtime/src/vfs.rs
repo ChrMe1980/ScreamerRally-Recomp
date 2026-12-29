@@ -8,9 +8,16 @@
 //! * Without a CD (the DOS release installed in a folder, whose executable runs without its
 //!   CD: [`Vfs::from_folder`]) `C:\SR` is overlaid on that folder instead, read-only too (a
 //!   file the game writes is copied into the host folder first), and there is no `D:`.
+//! * Files held in memory ([`set_memory_files`]) come before everything else: the track
+//!   editor serves the track it builds this way (`docs/06-track-editor.md`), read-only,
+//!   replaced as a whole on every update and never written to disk.
+//! * Below them, files the runtime itself puts in the place of the game's
+//!   ([`set_extended_files`]: the archives with the extra cars, `crate::extracars`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use sr_disc::{DirEntry, Disc, IsoFs};
 
@@ -23,6 +30,68 @@ pub enum Node {
     HostDir(PathBuf),
     CdFile(DirEntry),
     CdDir(DirEntry),
+    /// A file held in memory ([`set_memory_files`]).
+    MemFile(Arc<[u8]>),
+}
+
+/// Files held in memory, by canonical DOS path (`C:\SR\GFX\MAP82.DAT`).
+static MEMORY_FILES: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+
+/// Replace the files held in memory (paths as the game names them, any case, `/` or `\`;
+/// relative paths are below `C:\SR`). They hide host and CD files of the same name. Files
+/// already opened keep the bytes they were opened with.
+pub fn set_memory_files(files: impl IntoIterator<Item = (String, Arc<[u8]>)>) {
+    let map: HashMap<String, Arc<[u8]>> = files.into_iter().map(|(p, d)| (memory_key(&p), d)).collect();
+    *MEMORY_FILES.lock().unwrap() = if map.is_empty() { None } else { Some(map) };
+}
+
+/// The game's files with something added ([`set_extended_files`]), by canonical DOS path.
+static EXTENDED_FILES: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+
+/// Replace the set of the game's files served from memory with something added to them; a
+/// layer of its own, so that the track editor's updates ([`set_memory_files`], which come
+/// first) leave it alone. Paths as there.
+pub fn set_extended_files(files: impl IntoIterator<Item = (String, Arc<[u8]>)>) {
+    let map: HashMap<String, Arc<[u8]>> = files.into_iter().map(|(p, d)| (memory_key(&p), d)).collect();
+    *EXTENDED_FILES.lock().unwrap() = if map.is_empty() { None } else { Some(map) };
+}
+
+/// More files of that layer, beside those in it or in the place of one of the same name (an
+/// archive read from it with something added again).
+pub fn add_extended_files(files: impl IntoIterator<Item = (String, Arc<[u8]>)>) {
+    let mut all = EXTENDED_FILES.lock().unwrap();
+    all.get_or_insert_with(HashMap::new).extend(files.into_iter().map(|(p, d)| (memory_key(&p), d)));
+}
+
+/// The canonical key of a memory file's path.
+fn memory_key(path: &str) -> String {
+    let p = path.replace('/', "\\").to_ascii_uppercase();
+    let p = p.trim_start_matches('\\');
+    if p.len() >= 2 && p.as_bytes()[1] == b':' { p.to_string() } else { format!("{INSTALL_DIR}\\{p}") }
+}
+
+fn memory_file(abs: &str) -> Option<Arc<[u8]>> {
+    let of = |files: &Mutex<Option<HashMap<String, Arc<[u8]>>>>| files.lock().unwrap().as_ref()?.get(abs).cloned();
+    of(&MEMORY_FILES).or_else(|| of(&EXTENDED_FILES))
+}
+
+/// The memory files directly in directory `dir_abs`: (name, size).
+fn memory_listing(dir_abs: &str) -> Vec<(String, u32)> {
+    let dir = dir_abs.trim_end_matches('\\');
+    let of = |files: &Mutex<Option<HashMap<String, Arc<[u8]>>>>| -> Vec<(String, u32)> {
+        let guard = files.lock().unwrap();
+        let Some(map) = guard.as_ref() else { return Vec::new() };
+        map.iter()
+            .filter_map(|(k, d)| {
+                let (parent, name) = k.rsplit_once('\\')?;
+                parent.eq_ignore_ascii_case(dir).then(|| (name.to_string(), d.len() as u32))
+            })
+            .collect()
+    };
+    // (the first of a name counts: `Vfs::list`)
+    let mut v = of(&MEMORY_FILES);
+    v.extend(of(&EXTENDED_FILES));
+    v
 }
 
 impl Node {
@@ -162,6 +231,9 @@ impl Vfs {
     }
 
     pub fn lookup(&self, abs: &str) -> Option<Node> {
+        if let Some(data) = memory_file(abs) {
+            return Some(Node::MemFile(data));
+        }
         let (drive, rel) = Self::split(abs);
         match drive {
             2 => {
@@ -196,6 +268,7 @@ impl Vfs {
                 f.read_exact(&mut out).ok()?;
                 Some(out)
             }
+            Node::MemFile(d) => Some(d[d.len() - len.min(d.len())..].to_vec()),
             Node::CdFile(e) => {
                 let n = len.min(e.size as usize);
                 let pos = e.size as usize - n;
@@ -203,6 +276,16 @@ impl Vfs {
                 let data = self.disc?.read_data(e.lba + (pos / 2048) as u32, skip + n).ok()?;
                 Some(data.get(skip..skip + n)?.to_vec())
             }
+            _ => None,
+        }
+    }
+
+    /// The whole file `abs` (`None` when there is no such file or it cannot be read).
+    pub fn read_all(&self, abs: &str) -> Option<Vec<u8>> {
+        match self.lookup(abs)? {
+            Node::HostFile(p) => fs::read(p).ok(),
+            Node::CdFile(e) => self.iso.as_ref()?.read_file(&e).ok(),
+            Node::MemFile(d) => Some(d.to_vec()),
             _ => None,
         }
     }
@@ -247,6 +330,8 @@ impl Vfs {
                 Some(Node::HostFile(src)) if src != host => {
                     fs::copy(&src, &host).map_err(|_| 5u16)?;
                 }
+                // a memory file is read-only for the game
+                Some(Node::MemFile(_)) => return Err(5),
                 _ => {}
             }
         }
@@ -262,6 +347,10 @@ impl Vfs {
                 out.push(e);
             }
         };
+        let (mdate, mtime) = dos_datetime(1997, 10, 24, 10, 0, 0);
+        for (name, size) in memory_listing(dir_abs) {
+            push(ListEntry { name, size, is_dir: false, read_only: true, date: mdate, time: mtime }, &mut out);
+        }
         if drive == 2 {
             if let Ok(rd) = fs::read_dir(self.host_path(rel)) {
                 for e in rd.flatten() {

@@ -240,7 +240,12 @@ pub fn camera(cam: &GameCamera, map: &ViewMap, far_distance: f64) -> Camera {
 /// the quantised values made the sky jump by a row whenever a shaking camera crossed one, and
 /// against the interpolated frames' (already continuous) values at every simulation step.
 /// `ground` is the ground colour (`0xRRGGBB`).
-pub fn sky(cam: &GameCamera, map: &ViewMap, texture: u32, ground: u32) -> Sky {
+///
+/// With `turn` the picture is the whole turn of a new track (`sr_track::compile::Panorama`),
+/// as large on the screen as the game's (180 degrees of heading in 256 of its texels) but
+/// shown once round: its left edge lies north (-Z), where the heading is 0, and what lies in
+/// the direction of the camera stands in the middle of the view.
+pub fn sky(cam: &GameCamera, map: &ViewMap, texture: u32, turn: bool, ground: u32) -> Sky {
     let heading = cam.angles[1];
     let s0 = (2047.0 - heading).rem_euclid(1024.0) * 0.25;
     let h = horizon_row(16384.0 * (cam.angles[0] * ANGLE_UNIT).sin(), map);
@@ -251,7 +256,8 @@ pub fn sky(cam: &GameCamera, map: &ViewMap, texture: u32, ground: u32) -> Sky {
     let table = |i: f64| map.y_map.0 + map.y_map.1 * i;
     let top = table(map.y_off);
     let horizon = top + table(yb);
-    let s = if map.mirror { [s0 + 159.0, s0] } else { [s0, s0 + 159.0] };
+    let (s0, w) = if turn { ((-heading).rem_euclid(2048.0) * 0.125 - 0.25 * SKY_WIDTH, 0.5 * SKY_WIDTH) } else { (s0, SKY_WIDTH) };
+    let s = if map.mirror { [s0 + w, s0] } else { [s0, s0 + w] };
     Sky {
         texture,
         s: [s[0] as f32, s[1] as f32],
@@ -260,6 +266,9 @@ pub fn sky(cam: &GameCamera, map: &ViewMap, texture: u32, ground: u32) -> Sky {
         ground: (table(yb) < table(n1)).then_some(ground),
     }
 }
+
+/// The texels of the game's sky across the 640 pixels of a view.
+const SKY_WIDTH: f64 = 159.0;
 
 /// `7b218`'s h for a pitch sine `q14` (`[798ac]`), in floating point.
 fn horizon_row(q14: f64, map: &ViewMap) -> f64 {
@@ -329,6 +338,9 @@ pub struct NativeState {
     pub active: bool,
     /// Race frames are running (cleared by the menus' frame timer).
     pub in_race: bool,
+    /// The road kind each puff comes from, by its scene instance's address (Rally
+    /// Japan: `crate::puffs`).
+    pub puff_kinds: std::collections::HashMap<u32, u8>,
     /// The scene on the GPU is a menu's (W4-2, `native::menus`), not a race's.
     pub menu: bool,
     /// A menu's 3D scene is being drawn natively (from its draw call to the next frame).
@@ -347,6 +359,7 @@ pub struct NativeState {
     pub(super) tried: bool,
     meta: Vec<StaticMeta>,
     sky_texture: Option<u32>,
+    sky_turn: bool,
     vis: Option<super::visibility::StaticCells>,
     /// Fades per view slot (0 main, 1 second player, 2 rear-view mirror): the menus' scenes
     /// and the comparison rule (`SR_NATIVE_VIS=lists`).
@@ -370,9 +383,22 @@ pub struct NativeState {
     edited: [super::visibility::Edited; 3],
     edit_mode: [bool; 3],
     edit_lists: [Option<EditList>; 3],
+    /// Rally Japan (`crate::japan::sight`): per static its number in the track's table, how many
+    /// objects the grid has, and per view slot what was drawn last.
+    numbers: Vec<u32>,
+    cell_objects: usize,
+    seen: [Option<Seen>; 3],
+    /// ... and from where.
+    seen_from: [Option<[f64; 3]>; 3],
+    /// The table whose lists the visibility editor has.
+    listed: Option<std::sync::Arc<sr_track::sight::Sight>>,
+    /// How far the views' cars have driven (`native::sun`).
+    pub(super) driven: super::sun::Driven,
     /// The camera of the view drawn next, in floating point (interpolated frames), and the
     /// position between the last two simulation steps.
     camera_override: Option<GameCamera>,
+    /// The camera the main view was drawn with last (`crate::signs`).
+    main_drawn: Option<super::scene::Camera>,
     alpha: Option<f32>,
     /// The scene table's first car instance (env phase).
     car: u32,
@@ -435,6 +461,21 @@ struct EditList {
     cell: (u16, u16),
     /// `crate::visedit::effective_list` of `cell` (sorted; `None`: no list).
     list: Option<Vec<u32>>,
+}
+
+/// What a view slot draws on a track with a table of what can be seen (`NativeState::seen`).
+struct Seen {
+    table: std::sync::Arc<sr_track::sight::Sight>,
+    /// The place the eye is at (`None`: nobody looked from there, everything), the camera's cell
+    /// and the visibility editor's version it was put together for.
+    from: (Option<usize>, (u16, u16), u64),
+    target: Vec<bool>,
+}
+
+/// `SR_NATIVE_SIGHT=0` (diagnostics): everything in view on Rally Japan too.
+fn sight_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SR_NATIVE_SIGHT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SR_VISEDIT_LOG=1` (diagnostics): per main view of the game's own frames in the tool, the
@@ -511,6 +552,11 @@ pub fn set_camera_override(m: &mut Machine, cam: Option<GameCamera>, alpha: Opti
 pub fn drawing(m: &Machine) -> bool {
     let this_view = if m.native.menu { m.native.menu_drawing } else { m.native.in_race };
     m.native.active && this_view && m.glide.is_some()
+}
+
+/// The camera the race's main view was drawn with last, while the native renderer draws it.
+pub fn drawn_camera(m: &Machine) -> Option<super::scene::Camera> {
+    m.native.main_drawn.filter(|_| drawing(m) && !m.native.menu)
 }
 
 /// set_far was called (observer in `crate::widescreen`): from the race set-up it marks a
@@ -613,6 +659,9 @@ pub(super) fn activate(m: &mut Machine, build: super::extract::SceneBuild, build
             if !menu {
                 let t = std::time::Instant::now();
                 let mut map = crate::visedit::TrackMap::from_scene(&build.scene, &build.statics, crate::visibility::lists(m), &crate::toolmode::track_name(m).unwrap_or_else(|| "track".into()), crate::visedit::tool_mode());
+                if crate::japan::on() {
+                    map.id = crate::visedit::JAPAN.into();
+                }
                 // the road's line, for "Extend along the road" (`crate::road`)
                 map.road = crate::road::read(m).filter(|line| crate::road::fits(line, map.bounds)).and_then(|line| crate::road::Road::new(&line));
                 let (road_points, road_length) = map.road.as_ref().map_or((0, 0.0), |r| (r.points().len(), r.length()));
@@ -630,6 +679,7 @@ pub(super) fn activate(m: &mut Machine, build: super::extract::SceneBuild, build
             m.native.dynamics = dynamics_on().then(|| super::dynamics::Dynamics::new(m, &build, !menu));
             m.native.meta = build.statics;
             m.native.sky_texture = build.sky_texture;
+            m.native.sky_turn = build.sky_turn;
             m.native.fades = Default::default();
             m.native.backed = Default::default();
             m.native.lists_results = Default::default();
@@ -637,6 +687,10 @@ pub(super) fn activate(m: &mut Machine, build: super::extract::SceneBuild, build
             m.native.edited = Default::default();
             m.native.edit_mode = Default::default();
             m.native.edit_lists = Default::default();
+            m.native.numbers = build.numbers;
+            m.native.cell_objects = build.cell_objects;
+            m.native.seen = Default::default();
+            m.native.listed = None;
             m.native.car = find_car(m);
             m.native.active = true;
             m.native.menu = menu;
@@ -750,6 +804,9 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
     }
     // the chase cameras kept out of walls (only the drawn camera; native::camera)
     super::camera::adjust(m, &mut view, &cam, slot, alpha);
+    if slot == 0 && !m.native.menu {
+        m.native.main_drawn = Some(view.camera);
+    }
     let l = |a: u32| m.img.link(a);
     // sky and ground, or the flat background
     let rd = |a: u32| unsafe { mem::rd32(a) };
@@ -759,7 +816,7 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
         let ground = rgb565_to_888(rd(l(GROUND)) & 0xffff);
         match m.native.sky_texture {
             Some(t) => {
-                let k = sky(&cam, &map, t, ground);
+                let k = sky(&cam, &map, t, m.native.sky_turn, ground);
                 if sky_log() && slot == 0 {
                     // SR_NATIVE_SKY_LOG (diagnostics): the sky per main view, and for a
                     // whole-unit camera the horizon the game's integer arithmetic gives
@@ -847,11 +904,12 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
     let car = m.native.car;
     // the animation clock as the engine uses it (8246c: [1473a0] & 3FFFh)
     let clock = rd(l(CLOCK)) & 0x3fff;
-    // per object in the game ([7bb98] = instance +3Ch); one value: the player's car's
+    // per object in the game ([7bb98] = instance +3Ch): the player's car's here, and the
+    // other cars' own with the moving objects below where they differ (Arizona's gorge)
     let env_phase = if car != 0 && mem::readable(car, 0x40) { rd(car + 0x3c) } else { 0 };
     // the moving objects (wave 3)
     let race = race_t.map(|t| super::dynamics::RaceCtx { static_fade: &static_fade, t, tag: backing_tag });
-    let dynamics = super::dynamics::view_dynamics(m, &super::dynamics::ViewCtx { view: &view, cam, mirror: map.mirror, slot, extra, alpha, race });
+    let dynamics = super::dynamics::view_dynamics(m, &super::dynamics::ViewCtx { view: &view, cam, mirror: map.mirror, slot, extra, alpha, race, env_phase });
     // the visibility editor (docs/05-visibility-editor.md): the sector under its mouse blinks
     // in the main view (the moving objects above follow the rule's fades, not the blinking),
     // and the main view's camera, the player's car and the statics drawn are published
@@ -871,6 +929,7 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
             publish_live(m, &view, &cam, &static_fade, extra, alpha, blinked.is_some());
         }
     }
+    let sun = super::sun::for_view(m, slot, extra, alpha);
     let frame = FrameData {
         views: vec![view],
         static_fade: blinked.unwrap_or(static_fade),
@@ -884,6 +943,8 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
         dynamic_backing: dynamics.backing,
         dynamic_order: dynamics.order,
         dynamic_dissolve: dynamics.dissolve,
+        dynamic_env: dynamics.env,
+        sun,
     };
     let t1 = std::time::Instant::now();
     let Some(g) = m.glide.as_mut() else { return false };
@@ -898,6 +959,7 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
             s.views += 1;
             s.draws += v.draws as u64;
             s.triangles += v.triangles as u64;
+            crate::framelog::view(slot, extra, cam.pos, (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), v.draws as u64, v.triangles as u64);
         }
         Err(e) => {
             s.errors += 1;
@@ -980,6 +1042,11 @@ fn race_visibility(m: &mut Machine, cells: &super::visibility::GameCells, view: 
         } else {
             m.native.backed[slot] = Default::default();
         }
+    }
+    // Rally Japan: what can be seen from here (`crate::japan::sight`)
+    let table = crate::japan::sight::table().filter(|t| sight_on() && !lists_rule() && t.objects == m.native.cell_objects);
+    if let Some(table) = table {
+        return seen_visibility(m, table, view, cam_pos, ext, slot, extra, alpha, t0);
     }
     if edit {
         return edited_visibility(m, cells, view, cam_pos, ext, slot, extra, alpha, t0);
@@ -1152,6 +1219,79 @@ fn vis_clock(steps: &mut [u64; 3], extra_step: &mut [Option<u64>; 3], tags: &mut
     let t = if extra { s - 1.0 + alpha.unwrap_or(1.0) as f64 } else if interpolating { s - 1.0 } else { s };
     *tags += 1;
     (t, *tags << 2 | slot as u64)
+}
+
+/// The races' visibility for one view on a track with a table of what can be seen
+/// (`sr_track::sight`): the statics seen from the eye's place on the road, all the way round (the
+/// view's own frustum takes the rest away), with the visibility editor's edits on top; everything
+/// where nobody looked from. Fades as with edited lists, no GPU test. Returns as
+/// [`race_visibility`].
+#[allow(clippy::too_many_arguments)]
+fn seen_visibility(m: &mut Machine, table: std::sync::Arc<sr_track::sight::Sight>, view: &View, cam_pos: [f64; 3], ext: f32, slot: usize, extra: bool, alpha: Option<f32>, t0: std::time::Instant) -> (Vec<u8>, Vec<u8>, u64, f64) {
+    use super::visibility as v;
+    let (r, c) = game_cell(cam_pos);
+    let cell = (r as u16, c as u16);
+    let fresh = m.native.seen[slot].as_ref().is_none_or(|s| !std::sync::Arc::ptr_eq(&s.table, &table));
+    let edits = crate::visedit::edits_active() && !original_lists();
+    // another camera (the replay's cut from one to the next): 5 m and more from one picture to the next
+    let eye = view.camera.pos;
+    let cut = m.native.seen_from[slot].replace(eye).is_some_and(|e| (0..3).map(|k| (eye[k] - e[k]).powi(2)).sum::<f64>() > 1500.0 * 1500.0);
+    if fresh || cut {
+        // the table has just come: what it hides goes at once; after a cut nothing fades in
+        m.native.edited[slot] = Default::default();
+    }
+    if slot == 0 && edits && m.native.listed.as_ref().is_none_or(|l| !std::sync::Arc::ptr_eq(l, &table)) {
+        crate::visedit::set_lists(seen_cells(&table, &m.native.meta, &m.native.numbers));
+        m.native.listed = Some(table.clone());
+    }
+    let from = (table.place(view.camera.pos), cell, if edits { crate::visedit::version() } else { 0 });
+    if fresh || m.native.seen[slot].as_ref().is_none_or(|s| s.from != from) {
+        let mut target: Vec<bool> = m.native.numbers.iter().map(|&n| from.0.is_none_or(|p| (n as usize) >= table.objects || table.sees(p, n as usize))).collect();
+        if edits {
+            let (add, remove) = crate::visedit::changes(cell);
+            if let Some(vis) = m.native.vis.as_ref() {
+                for (cells, shown) in [(add, true), (remove, false)] {
+                    cells.iter().flat_map(|&c| vis.in_cell(c)).for_each(|&i| target[i as usize] = shown);
+                }
+            }
+        }
+        m.native.seen[slot] = Some(Seen { table, from, target });
+    }
+    let onscreen = v::on_screen(&m.native.meta, view, ext);
+    let (t, tag) = vis_clock(&mut m.native.vis_steps, &mut m.native.vis_extra_step, &mut m.native.backing_tags, slot, extra, alpha);
+    let target = &m.native.seen[slot].as_ref().unwrap().target;
+    let fade = m.native.edited[slot].update(target, &onscreen, t);
+    m.native.stats.vis_s += t0.elapsed().as_secs_f64();
+    if vis_log() && !extra {
+        let frame = m.glide.as_ref().map_or(0, |g| g.frames);
+        let count = |f: &dyn Fn(usize) -> bool| (0..fade.len()).filter(|&i| f(i)).count();
+        crate::info!(
+            "native vis seen: frame {frame} slot {slot} eye {:.0?} place {:?} cell {cell:?} targets {} onscreen {} drawn_onscreen {} fading {}",
+            view.camera.pos,
+            from.0,
+            count(&|i| target[i]),
+            count(&|i| onscreen[i]),
+            count(&|i| onscreen[i] && fade[i] > 0),
+            count(&|i| onscreen[i] && fade[i] > 0 && fade[i] < 255)
+        );
+    }
+    (fade, Vec::new(), tag, t)
+}
+
+/// The table as lists of cells, one per camera cell, as the visibility editor shows and changes
+/// them: every cell with something that can be seen from a place in the camera cell.
+fn seen_cells(table: &sr_track::sight::Sight, meta: &[StaticMeta], numbers: &[u32]) -> Vec<Vec<u32>> {
+    let mut lists: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); 65536];
+    for (p, place) in table.places.iter().enumerate() {
+        let (r, c) = game_cell(place.at.map(|v| v as f64));
+        let list = &mut lists[r * 256 + c];
+        for (s, &n) in meta.iter().zip(numbers) {
+            if (n as usize) < table.objects && table.sees(p, n as usize) {
+                list.insert((s.cell.0 as u32) << 16 | s.cell.1 as u32);
+            }
+        }
+    }
+    lists.into_iter().map(|l| l.into_iter().collect()).collect()
 }
 
 /// The races' visibility for one view while the visibility editor's edits are active
@@ -1450,7 +1590,7 @@ mod tests {
         assert_eq!(table >> 1, -4852);
         let cam = GameCamera { angles: [1950.0, 1543.0, 0.0], pos: [0.0; 3] };
         let map = ViewMap::race_main(107.0);
-        let k = sky(&cam, &map, 7, 0x405040);
+        let k = sky(&cam, &map, 7, false, 0x405040);
         // the game, by hand: (-54152 * -4852) >> 7 = 2052699, / -54152 = -37 (truncated
         // towards zero), h = -37 + 260 + 40 - 512 + 2 = -247; yb = 511 - 247 = 264
         assert_eq!(game_horizon_row(table, &map), -247.0);
@@ -1464,14 +1604,14 @@ mod tests {
         assert_eq!(k.ground, Some(0x405040));
         // the mirror (cy 45, height 70, y offset 28): h = -37.907 + 45 - 470 = -462.907, yb
         // = 48.093, horizon 1.2 (28 + 48.093); s swapped
-        let m = sky(&cam, &ViewMap::mirror(), 7, 0x405040);
+        let m = sky(&cam, &ViewMap::mirror(), 7, false, 0x405040);
         assert_eq!(m.s, [285.0, 126.0]);
         assert!((m.t[0] - 231.454).abs() < 1e-3 && m.t[1] == 255.0, "{:?}", m.t);
         assert!((m.horizon - 1.2 * 76.093).abs() < 1e-3);
         assert_eq!(m.ground, Some(0x405040));
         // looking further down in the mirror: the horizon clamps to the view (te > 0, no
         // ground)
-        let low = sky(&GameCamera { angles: [0.0, 0.0, 0.0], pos: [0.0; 3] }, &ViewMap::mirror(), 7, 1);
+        let low = sky(&GameCamera { angles: [0.0, 0.0, 0.0], pos: [0.0; 3] }, &ViewMap::mirror(), 7, false, 1);
         // h = 0 + 45 - 470 = -425, yb = 86 > 69: te = 8.5, yb = 69
         assert_eq!(low.t, [212.5, 246.5]);
         assert_eq!(low.ground, None);
@@ -1489,10 +1629,34 @@ mod tests {
         }
         // continuous: a hundredth of an angle unit moves the horizon by a hundredth of the
         // game's 0.39 rows per unit, never a whole row
-        let step = |p: f64| sky(&GameCamera { angles: [p, 1543.0, 0.0], pos: [0.0; 3] }, &map, 7, 0).horizon as f64;
+        let step = |p: f64| sky(&GameCamera { angles: [p, 1543.0, 0.0], pos: [0.0; 3] }, &map, 7, false, 0).horizon as f64;
         for p in [1950.0, 1950.5, 2047.99, 0.0, 30.0] {
             let d = (step(p + 0.01) - step(p)).abs();
             assert!(d > 0.0 && d < 0.01, "{p}: {d}");
+        }
+    }
+
+    #[test]
+    fn a_whole_turn_sky_shows_each_direction_once() {
+        let map = ViewMap::race_main(0.0);
+        // forward of the camera on the ground: north is -Z, east -X (the game's x is
+        // mirrored against Maya's)
+        for (heading, compass) in [(0.0, 0.0), (1536.0, 0.25), (1024.0, 0.5), (512.0, 0.75), (2047.0, 1.0 / 2048.0)] {
+            let cam = GameCamera { angles: [1950.0, heading, 0.0], pos: [0.0; 3] };
+            let rot = camera(&cam, &map, 40000.0).rot;
+            let (x, z) = (rot[6] as f64, rot[8] as f64);
+            let dir = (-x).atan2(-z) / std::f64::consts::TAU;
+            assert!((dir - compass).rem_euclid(1.0).min((compass - dir).rem_euclid(1.0)) < 1e-6, "{heading}: {dir}");
+            let k = sky(&cam, &map, 7, true, 0);
+            let middle = (k.s[0] + k.s[1]) as f64 / 2.0 / 256.0;
+            assert!((middle - compass).abs() < 1e-6, "{heading}: {middle}");
+            // the same size on the screen as the game's sky, whose 256 texels are half a turn
+            let game = sky(&cam, &map, 7, false, 0);
+            assert!((2.0 * (k.s[1] - k.s[0]) - (game.s[1] - game.s[0])).abs() < 1e-4);
+            assert_eq!((k.t, k.horizon), (game.t, game.horizon));
+            // the mirror shows its own direction, left and right swapped
+            let m = sky(&cam, &ViewMap::mirror(), 7, true, 0);
+            assert_eq!(m.s, [k.s[1], k.s[0]]);
         }
     }
 

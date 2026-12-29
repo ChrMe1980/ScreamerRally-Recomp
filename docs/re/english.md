@@ -187,7 +187,7 @@ Read by `52ec9` / `52f21` (open, find entry) and `c9c40` / `c9cac` (decompress):
   (5304f..53083); other compressed entries are decoded as they are read (inferred from the
   code; not needed here). Flags 0: stored.
 
-A Python unpacker following this (kept in the scratchpad, not in the repository) was run
+A Python unpacker following this (not in the repository) was run
 over every compressed entry of both languages' `LOCAL.DAT`, `GAME2.DAT`, `GRAF2.DAT` and the
 Italian `GAME.DAT`, `MENU12.DAT`, `LOGO2.DAT` (162 entries): each stream starts with the
 clear code and decodes to exactly the directory's size; the text entries read as plain
@@ -386,9 +386,8 @@ high-score screens were not compared on screen. Replays were not tested.
 
 ```powershell
 $T = "target\i686-pc-windows-msvc\release\srtool.exe"
-& $T disc "D:\GitHub_Projects\MyGitHub\ScreamerRally\work\disc-en\srally.cue"
-& $T extract "D:\GitHub_Projects\MyGitHub\ScreamerRally\work\disc-en\srally.cue" "D:\GitHub_Projects\MyGitHub\ScreamerRally\work\disc-en\files"
-& $T hash "D:\GitHub_Projects\MyGitHub\ScreamerRally\work\disc-en\files\START0\STRT3FX.EXE"
-& $T raw "D:\GitHub_Projects\MyGitHub\ScreamerRally\Screamer Rally.mds" 136236 400 it3.raw
-python -I tools\research\mds_info.py "D:\GitHub_Projects\MyGitHub\ScreamerRally\Screamer Rally.mds"
+& $T disc "work\disc-en\srally.cue"
+& $T extract "work\disc-en\srally.cue" "work\disc-en\files"
+& $T hash "work\disc-en\files\START0\STRT3FX.EXE"
+& $T raw "Screamer Rally.mds" 136236 400 it3.raw
 ```

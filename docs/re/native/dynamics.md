@@ -13,6 +13,7 @@ how it was obtained.
 | File | What |
 |---|---|
 | `crates/sr-runtime/src/native/dynamics.rs` | New. The scene-table models (parts, levels, meshes), the instances per simulation step, placement, detail levels, interpolation (orientations as rotations, the wheels' steering, camber and spin, `SpinRates`: the fix of 2026-11-21), the reflection scroll emulation, the skip of the game's drawing, `SR_DYN_CHECK`, `SR_DYN_INTERP_CHECK`, `SR_DYN_INFO`, `SR_DYN_PROBE`, `SR_DYN_HIDE`; unit tests. Since 2026-11-21 also: the objects of a view (instance, kind, position, radius, the parts' world heights) handed to `dynvis`, its fades and test marks per part instance (`DynOut`), the player's car (below), the `native dyn:` log line |
+| `crates/sr-runtime/src/native/wheels.rs` | New (2026-12-20). On the track editor's track only: the wheels drawn on the road ("The wheels on a new track's road") |
 | `crates/sr-runtime/src/native/dynvis.rs` | New (2026-11-21). Which moving objects are drawn: the ground map of the race's statics, the rule (drawn only where the world under them is drawn; never the player's car or a near object hidden), fades, the floating detector; unit tests. `docs/re/native/visibility.md`, "Moving objects" |
 | `crates/sr-runtime/src/native/extract.rs` | `SceneBuild::part_meshes` (every level of every scene-table part); shadows, smoke and tyre marks always decals (China's marks are mode 0); folded quads of scene-table models: later fan triangles more than 5 degrees out of the first triangle's plane also drawn reversed; `SR_DYN_CULL` (diagnostics) |
 | `crates/sr-runtime/src/native/frame.rs` | Three additive lines: `NativeState::dynamics` built with the scene, `FrameData::dynamics` from `dynamics::view_dynamics`, its statistics line; `SR_NATIVE_DYNAMICS=0`. Since 2026-11-21: the race's view context for the visibility (`RaceCtx`: the view's `static_fade`, the fades' clock, the backing tag), `FrameData::dynamic_fade` / `dynamic_backing`, the detector's results routed to `dynvis` |
@@ -74,8 +75,8 @@ is the stand-in), slots 1-11 at levels 0 and 1 (`SR_DYN_INFO=1` lists them per r
 ### Reflections (`scroll`)
 
 `bb380` (read in the disassembly, `bb3a5`..`bb5b0`), called for every drawn part whose part
-data has flag 2000h, adds to the instance's float accumulators +30h / +34h / +38h `[bb7e8]`
-(0.008) times the displacement since the position saved at +24h..+2Ch, rotated by the view's
+data has flag 2000h, adds to the instance's float accumulators +30h / +34h / +38h the rate
+`[bb7e8]` (0.002, in Arizona's gorge 0.03: below) times the displacement since the position saved at +24h..+2Ch, rotated by the view's
 float camera matrix `82420` (`x' = m0 x + m3 y + m6 z`, x87 precision, stored as floats),
 then saves the position; the offsets are `round(acc) & FFh` of x and z. So the first view that
 draws the object in a frame moves its reflection; the next sees no displacement. With the
@@ -90,6 +91,40 @@ coarser test keeps); with the engine's cull, 2.
 Interpolated frames use the accumulators interpolated between the two steps, without
 rounding (`scroll_of(.., false)`: `acc mod 256`); the game's own frames use the game's
 rounded offsets.
+
+**The rate and the picture depend on the road** (read in the disassembly, 2026-12-20). Every
+simulation step `266cc` runs for every car, the player's and the computer's (loops over the
+`[1435bc]` car records at `1296c8`, calls at `34fd9`, `35305`, `3567b`; `2cfb4` is a copy of it
+without a caller), and looks at the road kind under that car's front wheel (+6B0h):
+
+| Road kind | car +C84h | `[bb7e8]` (only when the car is the player's, `[car]` = `[13148c]`) |
+|---|---|---|
+| 11 (Arizona only, its file calls it "Terra gola", the earth of the gorge) | 8000h | 0.03 (3CF5C28Fh) |
+| any other | 0 | 0.002 (3B03126Fh) |
+
+(The 0.008 = 3C03126Fh in the executable's data is only the value before the first step.)
+Road kind 11 also sets bit 8 of the car's word at +BAh; no reader of it was found.
+`27111` copies car +C84h to the scene instance's +3Ch, the animation value of the reflection
+map: `(pictures x 8000h) >> 16` = 1 of Arizona's two, the gorge's rock instead of the sky.
+`39379` clears +C84h at the car's set-up. So the 1997 game already shows another
+surrounding in the windows where the road runs between walls: at once, per car, and at one
+rate for all cars, the player's.
+
+What that looks like: the map's 128 texels are 256 units, so in the open it slides 0.6
+units per metre (once round in 427 m, 15 s at 100 km/h: clouds), in the gorge 9 units per
+metre (once round in 28 m, 1 s at 100 km/h: walls passing by).
+
+New tracks with a tunnel use the same mechanism by place (`crate::tunnels`;
+`docs/06-track-editor.md`, "Tunnels").
+
+The native renderer gives each car the picture of its own instance (+3Ch, `InstState::env`,
+`own_pictures` -> `FrameData::dynamic_env`) when one differs from the player's, which is the
+frame's (`FrameData::env_phase`), in the mirror too; in interpolated frames the later step's, at
+once as in 1997. Until 2026-12-20 every car showed the player's picture, so in Arizona the
+computer's cars changed with it. When all agree nothing is sent, as before: always so on the
+other six tracks, none of whose drivable objects has road kind 11 (read from all 28 original
+grid files: 80 of Arizona's 735 objects have it, none elsewhere). Not seen in the running game
+yet.
 
 ### Interpolated frames
 
@@ -180,6 +215,31 @@ SR_INTERP_STEPS=3`, data `work/agents/fix1-data`; evidence in `work/agents/fix1/
   are computed once per step, parts that did not turn are taken as they are). The real-time
   per-view figures of the log were too noisy to compare (other game instances were running
   on the machine).
+
+### The wheels on a new track's road (2026-12-20)
+
+The game draws a wheel at its rest height less the suspension's travel (wheel record +3Ch,
++48h; `26734`). The travel comes from where the body holds the wheel over the ground
+(`2c004`, `2ae44`), and there pitch and roll have the wrong sign. The body itself stands
+right. On a simulated lap of Rally Japan (medians, tyre's lowest point):
+
+| | front | rear |
+|---|---|---|
+| downhill, over 8 % | 10.5 cm in the road | 9.3 cm above it |
+| flat | 5.7 cm above | 6.9 cm above |
+| uphill, over 8 % | 9.3 cm above | 10.1 cm in the road |
+
+The original tracks have it too, on 30 to 50 % of a lap; a track with long descents shows it
+more. On the editor's track (`crate::puffs::on()`) `native/wheels.rs` puts each wheel on the
+ground under it: the line between the two contact heights of its side (+44h), reached as far
+as the wheel can hang (+20h, a float: by the car's set-up, 5 units a step; in a jump it hangs
+there). A car drawn between two steps (replays, the ghost car: +990h is not its own state) has
+its wheels put there from the state it is drawn with, and how far they can hang from the two
+recorded steps (since 2026-12-27; before, a replay showed them up to 12 cm in the road: 13 % of
+the front wheels and 24 % of the rear ones more than 2 cm, now none). `SR_WHEEL_LOG=1` logs each
+drawn wheel's height over the road. Only the copied drawing state is changed, before the
+interpolation. The original tracks, the menus, the physics and the Glide path are as they
+were; so is the engine check (`SR_DYN_CHECK`), which runs without it.
 
 ### Which objects are drawn (2026-11-21)
 
@@ -299,7 +359,38 @@ its own).
   more draws per view (the puffs split by place and kept in order), submit 0.24-0.26 -> 0.25-
   0.27 ms per view; frame rates too noisy to compare.
 
-Diagnostics: `SR_SMOKE=noorder|nodissolve|hide` (comma-separated), `SR_SMOKE_LOG=FIRST,LAST`
+**Pictures between the game's, and walls (2026-12-28, every track).** The user: the particles
+(smoke, gravel, grass) run at a lower frame rate than the game, and are sometimes seen through
+walls; the ground must not cut them again.
+
+* *Films.* The dissolve of 3. fades, it moves nothing: a puff has 6 pictures (the cloud: 3, shown
+  twice) for 20 steps, ten a second. `crate::puffmotion` makes 12 pictures for each of the game's
+  at the scene's build, 128 x 128: flying bits (grass on Wales, Canada and Rally Japan, stones,
+  clods, spray) are taken apart into pieces, each found again in the next picture and moved
+  there; a cloud grows and rises from one picture's size and place to the next one's. At the
+  middle of the time of each of the game's pictures the film shows that one. An in-between frame
+  shows the puff's film at the interpolated animation; new and ended ones run on while they fade
+  (`puff_comes`, `puff_goes`), so the dissolve is only for those two. 2 to 11 films a race (Rally
+  Japan's road kinds have their own colours), about 0.1 to 0.8 s at the race's loading; with the
+  track editor they are kept (16 ms at an update).
+* *Walls.* The cause was rule 1: the 500 units (1.7 m) by which a puff may be behind the ground
+  hold for a wall or a rail as well, and the part under the ground plane shows on the ground in
+  front of a wall's foot. The depth tests are as before; the pixel shader now also reads the
+  depth the opaque passes left (`hidden_by_wall`, `NativeRenderer::look_at_depth`: a read-only
+  depth view and its textures): what is nearer than the card and stands up (steeper than about 53
+  degrees, or too thin to tell) hides it, softly from 20 to 80 units; ground keeps the 500 units;
+  what is lower than 33 cm over the puff's base goes by the point at that height in the same
+  column. Moving objects (stencil 80h) are no walls: the order over cars is unchanged.
+* *Checked* (`SR_DETERMINISTIC=1`, hidden desktop, before and after with the game's own pictures,
+  `SR_SMOKE=game`): the attract race, Rally China and Rally Japan, 1 508 frames: no puff on open
+  ground changed; at most 114 pixels of a frame differ (640 x 480), all where a puff showed
+  through a rail, hedge, trunk, wall or bank. The same run twice: identical. Smooth frames looked at on
+  Canada, Wales, Rally Japan (grass), Italy and Sweden. GPU test (WARP):
+  `walls_hide_the_puffs_and_the_ground_does_not` (wall, its foot, a post, a rail; flat ground, a
+  30 degree slope, a kerb).
+
+Diagnostics: `SR_SMOKE=noorder|nodissolve|hide|game` (comma-separated; `game`: only the game's
+pictures), `SR_SMOKE_LOG=FIRST,LAST`
 (every puff's state per step, the cars' positions, and what each puff shows per drawn frame of
 the main view).
 
@@ -524,4 +615,4 @@ frames byte-identical (SHA-256). With the switch off this branch adds one observ
 * `SceneBuild::part_meshes` (runtime side) replaces W2-1's proposed (model, slot) map; the
   level is part of the key.
 * `FrameData::env_phase` stays one value (the player's car's +3Ch): China's env map has one
-  frame.
+  frame. (Since 2026-12-20 `FrameData::dynamic_env` holds the cars' own where they differ.)

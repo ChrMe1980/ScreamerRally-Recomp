@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::Machine;
+use crate::japan::song::{Control, Playing};
 use crate::mem;
 use sr_disc::{TrackKind, lba_to_msf};
 
@@ -78,6 +79,9 @@ pub struct CdAudio {
     last_end: u32,
     pub volume: [u8; 4],
     gain: Arc<AtomicU32>,
+    /// Rally Japan's own song (`crate::japan::song`), in the place of the CD.
+    pub song: Playing,
+    pub song_control: Arc<Control>,
 }
 
 impl Default for CdAudio {
@@ -92,6 +96,8 @@ impl Default for CdAudio {
             last_end: 0,
             volume: [255; 4],
             gain: Arc::new(AtomicU32::new(0xffff)),
+            song: Playing::No,
+            song_control: Arc::default(),
         }
     }
 }
@@ -103,7 +109,7 @@ impl CdAudio {
     }
 
     /// Current position if audio is playing; clears the state at the end of the range.
-    fn position(&mut self) -> Option<u32> {
+    pub(crate) fn position(&mut self) -> Option<u32> {
         let (start, end, t0) = self.playing?;
         let pos = match &self.audio {
             Some(a) => {
@@ -138,7 +144,47 @@ impl CdAudio {
         self.playing = Some((start, end, crate::time::uptime()));
     }
 
+    /// `song` plays instead of the CD, until [`Self::end_song`] or a piece of the CD.
+    pub fn play_song(&mut self, song: Box<dyn sr_audio::Stream>) {
+        (self.playing, self.paused) = (None, None);
+        self.song_control.held.store(false, Ordering::Relaxed);
+        if let Some(a) = &self.audio {
+            a.set_music(Some(song));
+        }
+        self.song = Playing::Yes;
+    }
+
+    pub fn end_song(&mut self) {
+        if matches!(self.song, Playing::Yes | Playing::ToBeat | Playing::Paused)
+            && let Some(a) = &self.audio
+        {
+            a.set_music(None);
+        }
+        self.song = Playing::No;
+    }
+
+    pub fn song_volume(&mut self, v: u32) {
+        self.song_control.volume.store(v.min(255), Ordering::Relaxed);
+    }
+
+    /// The drive's stop and resume while there is a song: the first stop only holds it.
+    fn hold_song(&mut self, hold: bool) {
+        match (self.song, hold) {
+            (Playing::Yes | Playing::ToBeat, true) => {
+                self.song_control.held.store(true, Ordering::Relaxed);
+                self.song = Playing::Paused;
+            }
+            (Playing::Paused, true) => self.end_song(),
+            (Playing::Paused, false) => {
+                self.song_control.held.store(false, Ordering::Relaxed);
+                self.song = Playing::Yes;
+            }
+            _ => {}
+        }
+    }
+
     pub fn play(&mut self, start: u32, count: u32) {
+        self.end_song();
         crate::info!("CD audio: play LBA {start} for {count} sectors ({:.1} s)", count as f64 / 75.0);
         self.paused = None;
         self.last_start = start;
@@ -184,6 +230,39 @@ fn bcd(v: u8) -> u8 {
     (v / 10) << 4 | v % 10
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Silence;
+    impl sr_audio::Stream for Silence {
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            out.len() / 2
+        }
+    }
+
+    /// The pause menu's player on the song: hold, go on, stop (twice), another piece of the CD.
+    #[test]
+    fn the_song_in_place_of_the_cd() {
+        let mut cd = CdAudio::default();
+        cd.song_volume(200);
+        let state = |cd: &CdAudio| (cd.song, cd.song_control.volume.load(Ordering::Relaxed), cd.song_control.held.load(Ordering::Relaxed));
+        cd.play_song(Box::new(Silence));
+        cd.hold_song(true);
+        cd.song_volume(100);
+        assert_eq!(state(&cd), (Playing::Paused, 100, true));
+        cd.hold_song(false);
+        assert_eq!(state(&cd), (Playing::Yes, 100, false));
+        cd.hold_song(true);
+        cd.hold_song(true);
+        assert_eq!(cd.song, Playing::No);
+        cd.play_song(Box::new(Silence));
+        assert_eq!(state(&cd), (Playing::Yes, 100, false));
+        cd.play(1000, 75);
+        assert!(cd.song == Playing::No && cd.position().is_some());
+    }
+}
+
 /// Linear address of a real-mode far pointer stored at `at`.
 fn far(at: u32) -> u32 {
     let (off, seg) = unsafe { (mem::rd16(at) as u32, mem::rd16(at + 2) as u32) };
@@ -198,7 +277,11 @@ pub fn device_request(m: &mut Machine, _drive: u8, req: u32) {
         unsafe { mem::wr16(req + 3, ERROR | DONE | ERR_NOT_READY) };
         return;
     }
+    // a new track loads under the car (track editor): the music plays on
+    let keep = crate::keepcar::holding_music();
+    let song = m.cd.song != Playing::No;
     let status = match cmd {
+        12 | 132 | 133 | 136 if keep => DONE,
         3 => ioctl_input(m, req),
         12 => ioctl_output(m, req),
         13 | 14 => DONE, // device open / close
@@ -209,6 +292,10 @@ pub fn device_request(m: &mut Machine, _drive: u8, req: u32) {
             let (start, count) = unsafe { (mem::rd32(req + 0x0e), mem::rd32(req + 0x12)) };
             let start = if mode == 1 { from_redbook(start) } else { start };
             m.cd.play(start, count);
+            DONE
+        }
+        133 | 136 if song => {
+            m.cd.hold_song(cmd == 133);
             DONE
         }
         133 => {
@@ -225,7 +312,8 @@ pub fn device_request(m: &mut Machine, _drive: u8, req: u32) {
             ERROR | ERR_UNKNOWN_COMMAND
         }
     };
-    let busy = if m.cd.position().is_some() { BUSY } else { 0 };
+    let song = !matches!(m.cd.song, Playing::No | Playing::Paused);
+    let busy = if song || m.cd.position().is_some() { BUSY } else { 0 };
     unsafe { mem::wr16(req + 3, status | busy) };
 }
 

@@ -18,6 +18,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -37,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "screamer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "sr-audio",
  "sr-crt",
@@ -53,63 +59,74 @@ dependencies = [
 
 [[package]]
 name = "sr-audio"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "sr-crt"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "sr-disc"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "sr-input"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "sr-le"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "sr-render"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "sr-crt",
+ "sr-disc",
  "sr-runtime",
  "sr-scene",
+ "sr-track",
  "windows",
 ]
 
 [[package]]
 name = "sr-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "iced-x86",
+ "opus-pure",
  "sr-audio",
  "sr-disc",
  "sr-input",
  "sr-le",
  "sr-scene",
+ "sr-track",
  "windows-sys",
 ]
 
 [[package]]
 name = "sr-scene"
-version = "0.1.1"
+version = "0.2.0"
+
+[[package]]
+name = "sr-track"
+version = "0.2.0"
+dependencies = [
+ "sr-disc",
+]
 
 [[package]]
 name = "sr-viseditor"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "sr-render",
  "sr-runtime",
@@ -118,12 +135,13 @@ dependencies = [
 
 [[package]]
 name = "srtool"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "iced-x86",
  "sr-crt",
  "sr-disc",
  "sr-le",
+ "sr-track",
 ]
 
 [[package]]

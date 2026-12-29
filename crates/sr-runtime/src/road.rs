@@ -4,12 +4,13 @@
 //!
 //! The track loader (`37dd9`) loads `<map>opp.spl` from `data\<map>.dat` (`3ab00`, the
 //! "GAMESPLINE" file) into the table at `[139700]`: entries of 24h bytes (+0 the nodes, +1Ch
-//! their count), each a closed cubic Bezier spline in the ground plane. A node is 38h bytes:
+//! their count), each a closed spline in the ground plane. A node is 38h bytes:
 //! +4 / +8 the point (x, z, integers), +10h the next node's index (the last one: 0), +14h /
-//! +18h the handle the curve arrives on, +20h / +24h the handle it leaves on, +34h the
-//! distance along the line, which the loader measures (`37e21`: 100-unit steps of `363d4`);
+//! +18h handle A, +20h / +24h handle B, +34h the distance along the line, which the loader
+//! measures (`37e21`: 100-unit steps of `363d4`). The curve is the uniform quadratic B-spline
+//! of A0 B0 A1 B1 ... (docs/re/track/data.md);
 //! the cars' progress (car +C8h the node, +BCh the distance) runs along it. Every track has
-//! one line (sampled here every ~1000 units: Rally China 1 228 000 units, the game's own
+//! one line (sampled here every ~1000 units: Rally China about 1 237 000 units, the game's own
 //! measure 1 237 000). The count at `[139704]` reads 0 on Rally Italy during the race,
 //! although its line is there, so the table's first entry is read and checked instead.
 //!
@@ -49,14 +50,18 @@ pub fn read(m: &Machine) -> Option<Vec<[f32; 2]>> {
         }
         let b = node(next);
         let p = |x: i32, z: i32| [x as f64, z as f64];
-        let curve = [p(a[1], a[2]), p(a[8], a[9]), p(b[5], b[6]), p(b[1], b[2])];
-        // the control polygon's length bounds the curve's
-        let reach: f64 = curve.windows(2).map(|w| dist(w[0], w[1])).sum();
-        let steps = (reach / STEP).ceil().clamp(1.0, 256.0) as usize;
-        for i in 0..steps {
-            let t = i as f64 / steps as f64;
-            let q = bezier(&curve, t);
-            points.push([q[0] as f32, q[1] as f32]);
+        // the game's curve (docs/re/track/data.md): the uniform quadratic B-spline of the
+        // handles A0 B0 A1 B1 ..., node k's span in two halves (A_k, B_k, A_k+1) and
+        // (B_k, A_k+1, B_k+1)
+        let (ak, bk, an, bn) = (p(a[5], a[6]), p(a[8], a[9]), p(b[5], b[6]), p(b[8], b[9]));
+        for half in [[ak, bk, an], [bk, an, bn]] {
+            // the control polygon's length bounds the curve's
+            let reach = dist(half[0], half[1]) + dist(half[1], half[2]);
+            let steps = (reach / 2.0 / STEP).ceil().clamp(1.0, 256.0) as usize;
+            for i in 0..steps {
+                let q = quadratic(&half, i as f64 / steps as f64);
+                points.push([q[0] as f32, q[1] as f32]);
+            }
         }
     }
     Some(points)
@@ -70,10 +75,10 @@ pub fn fits(line: &[[f32; 2]], bounds: [f32; 4]) -> bool {
     !line.is_empty() && inside * 100 >= line.len() * 98
 }
 
-fn bezier(c: &[[f64; 2]; 4], t: f64) -> [f64; 2] {
-    let u = 1.0 - t;
-    let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-    [0, 1].map(|i| (0..4).map(|k| w[k] * c[k][i]).sum())
+/// A uniform quadratic B-spline segment (`4f18c`): `(1-t)^2/2 C0 + (1/2 + t - t^2) C1 + t^2/2 C2`.
+fn quadratic(c: &[[f64; 2]; 3], t: f64) -> [f64; 2] {
+    let w = [(1.0 - t) * (1.0 - t) / 2.0, 0.5 + t - t * t, t * t / 2.0];
+    [0, 1].map(|i| (0..3).map(|k| w[k] * c[k][i]).sum())
 }
 
 fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {

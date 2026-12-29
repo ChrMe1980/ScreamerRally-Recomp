@@ -18,7 +18,8 @@
 //! structure, its smoothing state and the simulation are not touched. Applied in the chase
 //! modes (F2..F4: modes 4, 6, 3) of the main views; the rear-view mirror gets the near plane
 //! only, and only while the player's car is not between its eye and the game's plane; not
-//! the bumper / in-car views, the attract mode's cameras or the menus. Setting
+//! the bumper / in-car views, the attract mode's cameras or the menus; and in Rally Japan, as
+//! the chase cameras, to the replay cameras that go round or beside the car ([`BESIDE_CAR`]). Setting
 //! `graphics.camera_collision` (default on); `SR_CAMERA_COLLISION=0|1` overrides it,
 //! `SR_CAMERA_NEAR=0` keeps the game's near plane, `SR_CAMERA_MIRROR=0` leaves the mirror
 //! alone, `SR_CAMERA_SOLID=all|keyed` (diagnostics) counts colour-keyed / tiny objects as
@@ -66,6 +67,9 @@ pub const NEAR_MARGIN: f64 = 8.0;
 pub const TINY_RADIUS: f32 = 120.0;
 /// Grid cell (world units, x and z).
 const CELL: f64 = 1024.0;
+/// A replay camera (mode 1) this near to the car goes round it (1100 units) or beside it (1320), at a height that
+/// takes no heed of the ground there: on a new track it is kept above it and out of walls.
+const BESIDE_CAR: f64 = 1700.0;
 /// A larger move of the game's camera between two steps is a cut (as `crate::interp`).
 const MAX_CAMERA_MOVE: f64 = 3000.0;
 
@@ -816,8 +820,24 @@ fn car_instances(m: &Machine) -> Vec<u32> {
     out
 }
 
+/// The scene instance of car `n` of the race.
+pub(crate) fn car_instance(m: &Machine, n: usize) -> Option<u32> {
+    m.native.camera.cars.get(n).copied().filter(|&i| mem::readable(i, 0x20))
+}
+
 fn rd(a: u32) -> u32 {
     unsafe { mem::rd32(a) }
+}
+
+/// The record of the car view `slot` follows (2, the mirror: the main view's).
+pub(crate) fn followed_record(m: &Machine, slot: usize) -> Option<u32> {
+    let obj = rd(m.img.link(VIEW_CAMERAS + 4 * if slot == 2 { 0 } else { slot as u32 }));
+    if obj < 0x10000 || !mem::readable(obj, CAMERA_CAR + 4) {
+        return None;
+    }
+    let rec = rd(obj + CAMERA_CAR);
+    let off = rec.wrapping_sub(m.img.link(CARS));
+    (off % CAR_RECORD == 0 && off / CAR_RECORD < 8).then_some(rec)
 }
 
 /// The car followed by view `slot` now (its record at the camera object's +ADCh).
@@ -888,7 +908,11 @@ pub fn adjust(m: &mut Machine, view: &mut View, cam: &GameCamera, slot: usize, a
     // the chase views get the pull-in and the near plane, the rear-view mirror the near
     // plane only (it is drawn from beside the car: nothing to pull towards)
     let mirror = slot == 2 || view.mirror;
-    let chase = mode == 3 || mode == 4 || mode == 6;
+    let mut chase = mode == 3 || mode == 4 || mode == 6;
+    if mode == 1 && !mirror && crate::japan::on() {
+        let car = if crate::interp::in_extra_draw() { m.native.camera.tracks[slot].car } else { followed_car(m, &m.native.camera, obj) };
+        chase = car.is_some_and(|c| len(sub(cam.pos, c.pos)) < BESIDE_CAR);
+    }
     let pull_on = chase && !mirror;
     let mut st = std::mem::take(&mut m.native.camera);
     if !(chase && !mirror || mirror && mirror_on()) {

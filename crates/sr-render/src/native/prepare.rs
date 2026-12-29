@@ -667,6 +667,14 @@ pub fn rotate(rot: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// [`EnvMix`]'s plane in the space of a model: `share = r . (p, 1)` at the model point `p`.
+pub fn env_share(e: &EnvMix, t: &Transform) -> [f32; 4] {
+    let b = t.basis.map(|v| v as f64);
+    let col = |j: usize| (0..3).map(|i| e.n[i] * b[i * 3 + j]).sum::<f64>() as f32;
+    let at = (0..3).map(|i| e.n[i] * t.origin[i]).sum::<f64>() + e.d;
+    [col(0), col(1), col(2), at as f32]
+}
+
 /// Largest absolute row scale of a basis (bounding sphere radius factor).
 pub fn max_scale(b: &[f32; 9]) -> f32 {
     let col = |j: usize| (b[j] * b[j] + b[3 + j] * b[3 + j] + b[6 + j] * b[6 + j]).sqrt();
@@ -855,6 +863,19 @@ mod tests {
         flatten_mesh(&tri, 5, &mut v, &mut n, &mut i);
         assert_eq!(n, vec![[1.0, 0.0, 0.0]; 3]);
         assert!(v.iter().all(|v| v.slot == 5));
+    }
+
+    #[test]
+    fn env_share_in_the_model_is_the_world_s() {
+        // an edge 600 units wide far out in the world, a model turned and shifted
+        let e = EnvMix { from: 0, to: 0x8000, n: [0.6 / 600.0, 0.0, 0.8 / 600.0], d: -(0.6 * 90_000.0 + 0.8 * -70_000.0) / 600.0 + 0.5 };
+        let (s, c) = 0.7f32.sin_cos();
+        let t = Transform { basis: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c], origin: [90_050.0, 3000.0, -70_100.0] };
+        let r = env_share(&e, &t);
+        for p in [[0.0f32; 3], [300.0, 80.0, -500.0], [-250.0, 400.0, 620.0]] {
+            let got = (r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]).clamp(0.0, 1.0);
+            assert!((got as f64 - e.share(t.apply(p))).abs() < 1e-5, "{p:?}");
+        }
     }
 
     #[test]

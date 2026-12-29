@@ -1025,6 +1025,23 @@ impl Painter {
         }
     }
 
+    /// The track editor's lines (the numbered area; where the sun was just turned to), at the
+    /// top middle: the overlay's font at twice its size.
+    pub fn draw_top(&self, surface: &IDXGISurface, size: (u32, u32), lines: &[String]) {
+        let Some(rt) = self.target(surface) else { return };
+        let s = 2 * ui_scale(size.1) as i32;
+        let mut y = 4 * s;
+        unsafe {
+            rt.BeginDraw();
+            for line in lines {
+                let c = paint_label(line, WHITE);
+                blit(&rt, &c, (size.0 as i32 - c.w * s) / 2, y, s);
+                y += (c.h + 2) * s;
+            }
+            let _ = rt.EndDraw(None, None);
+        }
+    }
+
     /// The frame rate counter in the bottom-left corner.
     pub fn draw_fps(&self, surface: &IDXGISurface, size: (u32, u32), label: &str) {
         let Some(rt) = self.target(surface) else { return };

@@ -364,7 +364,7 @@ pub fn closed(ctx: &Context, menu: &mut Menu) {
         return;
     }
     push_recent(&mut s, &key);
-    let _ = std::fs::write(&ctx.path, s.to_ini());
+    let _ = s.save(&ctx.path);
     let snapshot = s.clone();
     drop(s);
     rebuild(menu, &snapshot, &ctx.crt);

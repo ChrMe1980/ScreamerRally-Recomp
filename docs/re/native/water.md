@@ -38,6 +38,10 @@ a standing object reaches below it otherwise. Result: China 9 water, 4 cards, 12
 Arizona 48 water, 46 cards, 23 standing; the other tracks have no water (Canada's frames
 byte-identical to the build before).
 
+A new track may hang a whole body under its water (Rally Japan's golden pavilion): a static of the cards' own family
+`reflex` whose faces are not in one plane is a card too. It is drawn without depth, in the order of its faces, so the
+track's builder sorts them (`RallyJapan/track/mirror.py`). The original tracks have none, their result is unchanged.
+
 Checked: China's lake before the finish (frames 4 556-4 604 of the documented race) and
 Arizona's river (frames 1 700-2 200), side by side with the Glide path in the game's order
 (`SR_DEPTH=0`): the same reflections and wall feet.

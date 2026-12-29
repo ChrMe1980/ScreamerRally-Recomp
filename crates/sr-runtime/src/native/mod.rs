@@ -26,12 +26,16 @@ pub mod objects;
 pub mod png;
 
 pub mod polygons;
+pub mod sprites;
+pub mod sun;
 pub mod textures;
 pub mod transforms;
 /// Which statics are drawn (W2-3).
 pub mod visibility;
 /// The game's fake water reflections (reflection cards drawn on the water).
 pub mod water;
+/// The wheels on the road, on Rally Japan.
+pub mod wheels;
 pub mod world;
 
 use crate::Machine;

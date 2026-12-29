@@ -102,7 +102,8 @@ impl MixerState {
                 let mut i = voice.pos as usize;
                 if i >= n {
                     if voice.looping && n > 0 {
-                        voice.pos -= n as f64;
+                        // (a short loop at a very high pitch goes round more than once)
+                        voice.pos %= n as f64;
                         i = voice.pos as usize;
                     } else {
                         return false;
@@ -197,6 +198,10 @@ impl Audio {
         std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
+                // SR_NO_SOUND=1: nothing to the speakers (diagnostics; SR_AUDIO_CAPTURE still records)
+                if std::env::var("SR_NO_SOUND").is_ok_and(|v| v == "1") {
+                    silent_clock(&a);
+                }
                 if let Err(e) = wasapi::run(&a) {
                     eprintln!("audio: no output device ({e}); continuing silently");
                     a.device_ok.store(false, Ordering::Relaxed);
@@ -377,6 +382,19 @@ mod wasapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine of a car thrown out of the world: a step longer than the whole loop.
+    #[test]
+    fn a_loop_faster_than_itself() {
+        for original in [false, true] {
+            let mut m = MixerState { volumes: Volumes::default(), music: None, voices: Vec::new(), next_id: 1, scratch: Vec::new(), paused: false, original, held: (0.0, 0.0), hold_left: 0 };
+            let samples = Arc::new(vec![0.25; 100]);
+            m.voices.push(Voice { id: 1, samples, channels: 1, rate: 1_000_000_000, pos: 0.0, left: 1.0, right: 1.0, looping: true });
+            let mut out = [0.0; 256];
+            m.mix(&mut out);
+            assert!(m.voices.len() == 1 && out.iter().all(|&s| s == 0.25), "original {original}");
+        }
+    }
 
     #[test]
     fn soft_clip_shape() {

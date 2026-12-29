@@ -296,7 +296,7 @@ cbuffer Picture : register(b0)
 // and only the last target pixel of each block blends with the next texel, by how much of
 // it the next texel covers (sharp bilinear: the texel coordinate is pulled to the texel
 // centre except within half a target pixel of a texel edge, then sampled bilinearly).
-float4 ps_picture(BlitOut i) : SV_Target
+float4 picture(BlitOut i)
 {
     float2 t = i.uv * pic_size.xy;
     if (pic_mode.x < 0.5)
@@ -314,6 +314,11 @@ float4 ps_picture(BlitOut i) : SV_Target
     return tex0.SampleLevel(samp, t / pic_size.xy, 0);
 }
 
+float4 ps_picture(BlitOut i) : SV_Target
+{
+    return picture(i);
+}
+
 // ---- render scale (d3d.rs, module documentation) ----
 
 // ps_main for 3D polygons at a render scale: also marks the scene's coverage target
@@ -329,6 +334,15 @@ CovOut ps_main_cov(PsIn i)
     CovOut o;
     o.c = ps_main(i);
     o.k = float4(1, 1, 1, 1);
+    return o;
+}
+
+// A picture hung in the scene (a sign over a car): it is part of the 3D layer.
+CovOut ps_picture_cov(BlitOut i)
+{
+    CovOut o;
+    o.c = picture(i);
+    o.k = o.c.aaaa;
     return o;
 }
 

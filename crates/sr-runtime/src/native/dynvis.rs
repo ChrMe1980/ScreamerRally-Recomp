@@ -309,6 +309,11 @@ impl DynVis {
         DynVis { ground, ..Default::default() }
     }
 
+    /// The height of the race's ground under `p` ([`GroundMap::surfaces`]).
+    pub fn height(&self, p: [f64; 3]) -> Option<f64> {
+        self.ground.as_ref()?.surfaces(p).1
+    }
+
     /// Test results of a view: per tested object, its counts (`BackingResults::dynamics`).
     pub fn receive(&mut self, slot: usize, tag: u64, results: Vec<(u32, BackingCounts)>) {
         let Some(v) = self.views.get_mut(slot) else { return };

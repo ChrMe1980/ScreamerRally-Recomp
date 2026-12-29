@@ -8,8 +8,17 @@ use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XINPUT_VIBRATI
 
 use crate::PadState;
 
+/// `SR_NO_PAD=1` (test runs beside a game someone is playing): no controller is there.
+fn off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("SR_NO_PAD").is_some())
+}
+
 /// State of controller `slot` (0-3), `None` if not connected.
 pub fn get(slot: u32) -> Option<PadState> {
+    if off() {
+        return None;
+    }
     let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
     if unsafe { XInputGetState(slot, &mut st) } != ERROR_SUCCESS {
         return None;
@@ -21,6 +30,9 @@ pub fn get(slot: u32) -> Option<PadState> {
 /// Motor speeds of controller `slot`: left = low-frequency (heavy), right = high-frequency
 /// (light). Returns XInput's result (0 = done, 1167 = not connected).
 pub fn set_vibration(slot: u32, left: u16, right: u16) -> u32 {
+    if off() {
+        return 1167;
+    }
     let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: left, wRightMotorSpeed: right };
     unsafe { XInputSetState(slot, &mut v) }
 }

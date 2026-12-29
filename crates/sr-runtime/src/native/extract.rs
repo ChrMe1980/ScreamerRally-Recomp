@@ -70,10 +70,20 @@ pub struct SceneBuild {
     pub statics: Vec<StaticMeta>,
     /// Index into `scene.textures` of the background (sky) picture, if there is one.
     pub sky_texture: Option<u32>,
+    /// That picture is the whole turn of a new track (`sr_track::compile::Panorama`), not the
+    /// game's half turn.
+    pub sky_turn: bool,
     /// The part meshes of the scene-table models (cars, shadows, smoke, tyre marks; wave 3,
     /// `native::dynamics`): one per (model, part slot, detail level) present, in the part's
     /// own space.
     pub part_meshes: Vec<PartMesh>,
+    /// The puffs' part meshes in each surface's colour: (part mesh, road kind id) -> mesh
+    /// (Rally Japan: `crate::puffs`; empty otherwise).
+    pub puff_meshes: HashMap<(u32, u8), u32>,
+    /// Per static: its number among all objects of the grid's cells (by row, column, list and
+    /// place in the list: the order of `sr_track::sight`), and how many there are.
+    pub numbers: Vec<u32>,
+    pub cell_objects: usize,
 }
 
 /// A part mesh of a scene-table model: part slot `slot` of model `model` at detail level
@@ -298,7 +308,7 @@ struct Builder<'a> {
     scene: SceneData,
     extra: Extra,
     /// (material address, culling, decal pull) -> material.
-    materials: HashMap<(u32, Cull, u32), u32>,
+    materials: HashMap<(u32, Cull, u32, bool), u32>,
     /// Data block of the environment-map library ([aa6a8]), 0 when none.
     env_base: u32,
     counts: Counts,
@@ -353,12 +363,22 @@ impl<'a> Builder<'a> {
         Some(idx)
     }
 
+    /// Rally Japan's whole-turn background, if it has one (day or night as the race's
+    /// condition).
+    fn add_panorama(&mut self) -> Option<u32> {
+        let night = rd32(self.m.img.link(crate::conditions::CONDITION)) & 1 != 0;
+        let (width, height, pixels) = crate::japan::panorama(night)?;
+        let idx = self.scene.textures.len() as u32;
+        self.scene.textures.push(TextureData { width, height, format: TexFormat::Rgba8, pixels, mipmaps: Mipmaps::None });
+        Some(idx)
+    }
+
     /// The scene material of game material `mat` (an entry of the directory at `base`) for
-    /// objects of `kind`, and the builder mode of its polygons.
-    fn material(&mut self, base: u32, mat: u32, kind: Kind) -> Option<(u32, u8)> {
+    /// objects of `kind`, and the builder mode of its polygons. `tiled`: the picture repeats.
+    fn material(&mut self, base: u32, mat: u32, kind: Kind, tiled: bool) -> Option<(u32, u8)> {
         let cull = kind.cull();
         let pull = kind.pull();
-        let key = (mat, cull, pull.to_bits());
+        let key = (mat, cull, pull.to_bits(), tiled);
         if let Some(&i) = self.materials.get(&key) {
             return Some((i, self.extra.mat_mode[i as usize]));
         }
@@ -440,6 +460,9 @@ impl<'a> Builder<'a> {
             _ => textured(Transparency::Opaque, Wrap::Clamp),
         };
         out.cull = cull;
+        if tiled {
+            out.wrap = [Wrap::Repeat; 2];
+        }
         if mode == 2 && kind != Kind::World && dyn_cull_env().as_deref() == Some("flat") {
             out.cull = Cull::None;
         }
@@ -547,7 +570,10 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let maddr = model.poly_base.wrapping_add(mat_off as i16 as i32 as u32);
-                let Some((mi, mode)) = self.material(model.poly_base, maddr, kind) else {
+                // a track made with the editor repeats a picture across a polygon (sr-track, world.rs); the
+                // 1997 files have no coordinate past 256
+                let tiled = kind == Kind::World && has_uv && offs.iter().any(|&o| [0, 2].iter().any(|&k| r.i16(uv_at + o as u32 + k).unwrap_or(0) > 256));
+                let Some((mi, mode)) = self.material(model.poly_base, maddr, kind, tiled) else {
                     self.counts.bad_polygons += 1;
                     continue;
                 };
@@ -651,7 +677,7 @@ fn build_with(m: &Machine, menu: Option<bool>) -> Option<(SceneBuild, Extra)> {
     let t0 = Instant::now();
     let mut r = Reader::default();
     let cells = menu.unwrap_or(true);
-    let (w, _cells, objects) = match world::read_world_with(m, &mut r, cells) {
+    let (w, grid, objects) = match world::read_world_with(m, &mut r, cells) {
         Ok(x) => x,
         Err(e) => {
             crate::warn!("extract: the world cannot be read: {e}");
@@ -673,14 +699,26 @@ fn build_with(m: &Machine, menu: Option<bool>) -> Option<(SceneBuild, Extra)> {
         level: None,
     };
     b.add_textures();
-    let sky_texture = if cells { b.add_sky() } else { None };
+    let panorama = if cells && menu.is_none() { b.add_panorama() } else { None };
+    let sky_turn = panorama.is_some();
+    let sky_texture = panorama.or_else(|| if cells { b.add_sky() } else { None });
     let t_tex = t0.elapsed();
 
     // world meshes (one per model, all parts placed) and the statics
     let mut world_mesh: HashMap<u32, Option<u32>> = HashMap::new();
     let mut statics = Vec::new();
+    // each cell's first number (`SceneBuild::numbers`)
+    let mut cell_objects = 0usize;
+    let mut first: HashMap<(u16, u16, u8), u32> = HashMap::new();
+    for c in &grid {
+        for list in 0..2u8 {
+            first.insert((c.row, c.col, list), cell_objects as u32);
+            cell_objects += c.count[list as usize] as usize;
+        }
+    }
+    let mut numbers = Vec::new();
     for o in objects.iter().filter(|o| matches!(o.source, Source::Cell { .. })) {
-        let Source::Cell { row, col, list, .. } = o.source else { continue };
+        let Source::Cell { row, col, list, index } = o.source else { continue };
         let mesh = *world_mesh.entry(o.model).or_insert_with(|| {
             let model = w.model(o.model)?.clone();
             let n = model.parts.min(13) as usize;
@@ -704,6 +742,7 @@ fn build_with(m: &Machine, menu: Option<bool>) -> Option<(SceneBuild, Extra)> {
             b.counts.billboards += 1;
         }
         let transform = object_transform(o.angles, o.pos);
+        numbers.push(first.get(&(row, col, list)).map_or(u32::MAX, |n| n + index));
         statics.push((Instance { mesh, transform, phase: phase_of(o.anim), scroll: [0.0; 2] }, (row, col), o.addr, list == 0));
     }
     let t_world = t0.elapsed();
@@ -780,6 +819,35 @@ fn build_with(m: &Machine, menu: Option<bool>) -> Option<(SceneBuild, Extra)> {
     b.extra.ground = ground;
     let t_ground = t0.elapsed();
 
+    // a new track's buildings, shaded by its sun (`native::sun`): their own copies
+    let sun = if menu.is_none() { super::sun::load(m) } else { None };
+    if menu.is_none() {
+        super::sun::set(m, sun.as_ref());
+    }
+    if let Some(sun) = sun {
+        let names: Vec<String> = b.scene.statics.iter().map(|s| b.extra.meshes[s.mesh as usize].name.clone()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let t = Instant::now();
+        let added = super::sun::shade(&mut b.scene, &refs, &sun);
+        // the bookkeeping beside the scene's lists: the copied ones'
+        for &from in &added.meshes {
+            let info = b.extra.meshes[from as usize].clone();
+            b.extra.meshes.push(info);
+        }
+        for &from in &added.materials {
+            let mode = b.extra.mat_mode[from as usize];
+            b.extra.mat_mode.push(mode);
+        }
+        crate::info!(
+            "sun: {} objects shaded ({} of {} models, {} triangles) in {:.1} ms",
+            added.meshes.len(),
+            sun.models.iter().filter(|n| names.contains(n)).count(),
+            sun.models.len(),
+            added.triangles,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
     // the game's fake water reflections (`native::water`): the water's statics, the reflection
     // cards and the flat objects standing in the water each get their own copy of their mesh:
     // the water's materials drawn as `Layer::Water`, the cards' as `Layer::Reflection`, and a
@@ -845,6 +913,46 @@ fn build_with(m: &Machine, menu: Option<bool>) -> Option<(SceneBuild, Extra)> {
                 names_of(true)
             );
         }
+    }
+
+    // a new track's single people turn to the eye (`native::sprites`)
+    if menu.is_none() {
+        let names: Vec<String> = b.scene.statics.iter().map(|s| b.extra.meshes[s.mesh as usize].name.clone()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let added = super::sprites::turn(&mut b.scene, &refs);
+        for &from in &added.meshes {
+            let info = b.extra.meshes[from as usize].clone();
+            b.extra.meshes.push(info);
+        }
+        for &from in &added.materials {
+            let mode = b.extra.mat_mode[from as usize];
+            b.extra.mat_mode.push(mode);
+        }
+        if added.statics > 0 {
+            crate::info!("sprites: {} objects turn to the eye ({} models)", added.statics, added.meshes.len());
+        }
+    }
+
+    // Rally Japan's puffs: each surface its own (`crate::puffs`)
+    let mut puff_meshes = HashMap::new();
+    let dust = if menu.is_none() { crate::japan::dust() } else { Vec::new() };
+    if !dust.is_empty() {
+        let puffs: Vec<u32> = b.extra.part_levels.iter().filter(|p| scene_models.get(&p.model) == Some(&Kind::Smoke)).map(|p| p.mesh).collect();
+        puff_meshes = crate::puffs::variants(&mut b.scene, &puffs, &dust);
+        // the bookkeeping beside the scene's lists (decals: the builder's mode 7)
+        b.extra.meshes.resize(b.scene.meshes.len(), MeshInfo::default());
+        b.extra.mat_mode.resize(b.scene.materials.len(), 7);
+        let what: Vec<_> = dust.iter().map(|d| (d.colour, d.bits.as_ref().map_or(0, |b| b.len()))).collect();
+        crate::info!("puffs: {} meshes for {} road kinds (colour, frames of another track's bits): {what:?}", puff_meshes.len(), dust.len());
+    }
+
+    // the puffs' films with the pictures between the game's (`crate::puffmotion`)
+    if menu.is_none() && std::env::var_os("SR_SMOKE").is_none_or(|v| !v.to_string_lossy().contains("game")) {
+        let t = Instant::now();
+        let mut puffs: Vec<u32> = b.extra.part_levels.iter().filter(|p| scene_models.get(&p.model) == Some(&Kind::Smoke)).map(|p| p.mesh).collect();
+        puffs.extend(puff_meshes.values());
+        let films = crate::puffmotion::smooth(&mut b.scene, &puffs);
+        crate::info!("puffs: {films} films made smooth in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     }
 
     // summary
@@ -926,7 +1034,7 @@ fn build_with(m: &Machine, menu: Option<bool>) -> Option<(SceneBuild, Extra)> {
     crate::info!("{}", ground_summary(&b.extra.ground));
     b.extra.summary = s;
     let part_meshes = b.extra.part_levels.clone();
-    Some((SceneBuild { scene: b.scene, statics: metas, sky_texture, part_meshes }, b.extra))
+    Some((SceneBuild { scene: b.scene, statics: metas, sky_texture, sky_turn, part_meshes, puff_meshes, numbers, cell_objects }, b.extra))
 }
 
 /// An object's model -> world transform: R(angles) (row-major, f32) and its position (f64).
@@ -1381,7 +1489,7 @@ pub fn race_frame(m: &mut Machine) {
     // the background picture stays in texture memory unchanged
     if c.race_frames % 50 == 0 {
         if let (Some((b, x)), Some(gl)) = (c.build.as_ref(), m.glide.as_ref()) {
-            if let Some(t) = b.sky_texture {
+            if let Some(t) = b.sky_texture.filter(|_| !b.sky_turn) {
                 let start = rd32(m.img.link(textures::SKY_TMU)) as usize;
                 let n = b.scene.textures[t as usize].pixels.len();
                 c.stats.sky_checks += 1;
@@ -1522,7 +1630,8 @@ fn instance_part(m: &Machine, x: &Extra, inst: u32, slot: u32, cam_angles: [i32;
     }
     let pa = [rd32(b + 8) as i32, rd32(b + 0xc) as i32, rd32(b + 0x10) as i32];
     let pp = [rd32(b + 0x14) as i32 as f64, rd32(b + 0x18) as i32 as f64, rd32(b + 0x1c) as i32 as f64];
-    let part = transforms::Affine::new(rotation(pa), pp);
+    let round = crate::roundwheels::marked(model.wrapping_add(rd32(model + 0x18 + 4 * slot)));
+    let part = transforms::Affine::new(crate::roundwheels::lowered(rotation(pa), round), pp);
     Some((mesh, transforms::Affine::new(rotation(angles), pos).after(&part)))
 }
 

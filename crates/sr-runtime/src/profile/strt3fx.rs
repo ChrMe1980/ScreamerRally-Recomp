@@ -15,6 +15,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         &[0x66, 0xba, 0x78, 0x00, 0x66, 0xb8, 0x00, 0xff, 0xcd, 0x21],
         cstart_dos4g,
     )?;
+    crate::sites::check_all(&m.img, &environment_sites())?;
+    crate::sites::apply(m, &environment_sites())?;
     // Glide 2.x imports: 130 lazy-binding thunks (`call 0xdfd8c`) at ee92c, names at eebb8.
     // Binding them directly replaces the DOS/4GW DLL loader and glide2x.ovl.
     crate::glide::bind_imports(m, 0xee92c, 0xeebb8, 130, 0xdfd8c)?;
@@ -50,12 +52,41 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     crate::widescreen::install_draw_distance(m, dd)?;
     let unlock = m.options.unlock_all;
     crate::unlock::install(m, unlock)?;
+    // after it: the progress file's redirected save
+    let cars = [m.options.stratos, m.options.impreza];
+    crate::extracars::install(m, cars)?;
+    // after both: the archives with the cars in them get the track's pictures too
+    let japan = m.options.rally_japan.clone();
+    crate::japan::install(m, japan)?;
+    // after both: its picture is in an archive with theirs
+    crate::anniversary::install(m)?;
+    if m.japan.on
+        && let Err(e) = crate::puffs::install(m)
+    {
+        crate::warn!("Rally Japan: every surface throws up the same: {e}");
+    }
+    crate::opponents::install(m)?;
+    let laps = m.options.drivers.clone();
+    crate::drivers::install(m, laps.as_deref())?;
     // the visibility editor's game window (`--vis-editor` only; nothing installed otherwise)
     crate::toolmode::install(m)?;
+    // bridges on new tracks (a track with a level table only; docs/06-track-editor.md)
+    crate::bridges::install(m)?;
+    crate::roadheight::install(m)?;
+    // tunnels on new tracks (a track with a tunnel table only)
+    crate::tunnels::install(m)?;
+    // the track editor's live link (`--track-editor` only; nothing installed otherwise)
+    if let Err(e) = crate::trackedit::install(m) {
+        crate::warn!("{e}");
+    }
     // interpolated frames: the main camera of each frame is taken when the HUD starts
     crate::interp::set_enabled(m.options.interpolate);
     crate::interp::set_fps_cap(m.options.fps_cap);
     m.install_observer("hud (interpolation)", crate::interp::HUD_ENTRY, hud_entry)?;
+    // the loading screen can be read
+    crate::loadscreen::install(m)?;
+    // the signs over the cars belong to the native renderer's scene
+    crate::signs::install(m)?;
     // the game's end-of-frame drawing follows the rear-view mirror: where it ends in the
     // recording (extra frames draw the mirror again)
     m.install_observer("frame end (interpolation)", crate::interp::FRAME_END, |m, _f, tramp| {
@@ -69,13 +100,22 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         m.interp.work_start = Some(std::time::Instant::now());
         crate::autopilot::tick(m);
         crate::toolmode::race_frame(m);
+        crate::bridges::race_frame(m);
+        crate::drivers::race_frame(m);
+        crate::tunnels::race_frame(m);
+        crate::trackedit::race_frame(m);
         crate::conditions::race_frame(m);
         crate::interp::log_objects(m);
+        crate::sos_digi::log(m);
         crate::native::race_frame(m);
+        crate::japan::song::race_frame(m);
         crate::rumble::race_step(m);
+        crate::racelog::race_step(m);
+        crate::drivers::practice::race_step(m);
         crate::hooks::HookResult::Resume(tramp)
     })?;
     crate::native::install(m);
+    crate::racelog::install(m)?;
 
     // Frame pacing. Both frame timers (4f6de menus, 4f780 race) wait for one 100 Hz tick,
     // then use the elapsed time as the simulation step but never less than 0.02 s: above
@@ -91,6 +131,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         crate::pacing::enter_timer(false);
         // menus: the native renderer draws race views only
         crate::native::frame::menu_frame(m);
+        crate::trackedit::menu_frame();
         crate::hooks::HookResult::Resume(tramp)
     })?;
     m.install_observer("race frame timer (pacing)", crate::pacing::RACE_TIMER, |_m, _f, tramp| {
@@ -248,6 +289,23 @@ fn cstart_dos4g(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     f.ebp = 0;
     crate::debug!("cstart: command line at {dest:#x}, program '{}'", m.program);
     HookResult::Resume(l(0xbf3b3))
+}
+
+/// The C library's `__setenvp` (ed522) keeps the environment's selector in FS while it allocates
+/// memory for its copy, then reads it back into ES. FS is Windows' own register (the TEB), and
+/// Windows may set it back whenever the thread is interrupted: on a busy PC the game now and then
+/// ended here before it began. The environment is in flat memory like everything else, so DS has
+/// the same selector and FS stays as it is.
+fn environment_sites() -> [crate::sites::Site; 3] {
+    use crate::sites::patch;
+    const FROM_DS: &[u8] = &[0x8c, 0xd8]; // mov eax, ds
+    [
+        // mov fs, word ptr [_Envptr + 4]: nothing (a 6-byte nop)
+        patch("environment: its selector", 0xed537, &[0x8e, 0x25, 0x0d, 0x3a, 0x12, 0x00], &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00]),
+        // mov eax, fs
+        patch("environment: counted", 0xed541, &[0x8c, 0xe0], FROM_DS),
+        patch("environment: copied", 0xed599, &[0x8c, 0xe0], FROM_DS),
+    ]
 }
 
 /// fs:/gs: accesses of the asm polygon engine's near-plane clipper (ced83-cf4xx; reviewed

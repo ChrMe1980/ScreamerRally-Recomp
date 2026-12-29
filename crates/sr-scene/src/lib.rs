@@ -151,6 +151,11 @@ pub struct Material {
     pub wrap: [Wrap; 2],
     /// The game asks for bilinear filtering (used when the filter setting is "game").
     pub bilinear: bool,
+    /// A picture that stands upright and turns to the eye (a new track's single people): the
+    /// vertices' normals are not directions but `[x, side, z]`, the vertex's place beside the
+    /// upright axis it turns about: in the model's own axes, and to the right as seen from
+    /// its front.
+    pub upright: bool,
 }
 
 impl Default for Material {
@@ -165,6 +170,7 @@ impl Default for Material {
             combine: Combine::Modulate,
             wrap: [Wrap::Repeat; 2],
             bilinear: false,
+            upright: false,
         }
     }
 }
@@ -348,6 +354,15 @@ pub enum Combine {
     Modulate,
     /// colour = texel, alpha = texel alpha * vertex alpha.
     Replace,
+    /// colour = texel * the light [`FrameData::sun`] gives the corner, whose normal in the
+    /// world is packed in the vertex colour ([`pack_normal`]); alpha = texel alpha * vertex
+    /// alpha. Statics only (a new track's buildings, `sr_runtime::native::sun`).
+    Sunlit,
+}
+
+/// A unit vector as the red, green and blue of a vertex colour ([`Combine::Sunlit`]).
+pub fn pack_normal(n: [f64; 3]) -> [u8; 3] {
+    n.map(|v| ((v + 1.0) * 127.5).round() as u8)
 }
 
 /// A mesh vertex.
@@ -466,9 +481,8 @@ pub struct FrameData {
     /// [`AnimSource::Phase`].
     pub clock: u32,
     /// The reflection map's animation value, for [`AnimSource::Env`]. In the game it is
-    /// per object (`[7bb98]` = instance +3Ch); Rally China's reflection map has a single
-    /// frame, so one value per frame (the player's car's +3Ch) is enough until a track
-    /// with an animated reflection map shows otherwise.
+    /// per object (`[7bb98]` = instance +3Ch); this is the player's car's, shown by every
+    /// object without a value of its own in [`FrameData::dynamic_env`].
     pub env_phase: u32,
     /// Moving objects (cars, wheels, moving parts), meshes of the scene. The order matters:
     /// cars, marks, shadows, smoke far to near (as the runtime fills it; decals draw in this
@@ -512,6 +526,57 @@ pub struct FrameData {
     /// between the two steps' pictures of the entry (its [`AnimSource::Phase`] texture frame;
     /// [`Dissolve`]). Empty or [`Dissolve::NONE`]: the frame of [`Instance::phase`] only.
     pub dynamic_dissolve: Vec<Dissolve>,
+    /// Per [`FrameData::dynamics`] entry, its own reflection pictures instead of
+    /// [`FrameData::env_phase`]'s ([`EnvMix`]; a new track's tunnels, and cars in and out of
+    /// Arizona's gorge at once). Empty: `env_phase` for all.
+    pub dynamic_env: Vec<EnvMix>,
+    /// The light of [`Combine::Sunlit`]. Other materials do not look at it.
+    pub sun: SunLight,
+}
+
+/// The light of a new track's buildings (`sr_track::sun::Shading`, which explains it): a corner
+/// that faces `n` is lit by `ground` to `sky` by how far it looks up, and by `direct` times
+/// `dir . n` where that is not negative (where it is, the rest is `back` times that darker).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SunLight {
+    /// Unit vector towards the sun (world).
+    pub dir: [f32; 3],
+    pub back: f32,
+    pub direct: [f32; 3],
+    pub sky: [f32; 3],
+    pub ground: [f32; 3],
+}
+
+impl Default for SunLight {
+    /// Everything as its picture is.
+    fn default() -> SunLight {
+        SunLight { dir: [0.0, 1.0, 0.0], back: 0.0, direct: [0.0; 3], sky: [1.0; 3], ground: [1.0; 3] }
+    }
+}
+
+/// [`FrameData::dynamic_env`]: the pictures of the reflection map ([`AnimSource::Env`]) an
+/// instance's surfaces show. At the world point `p` they are `share` = `n . p + d`, kept
+/// within 0..=1, of the picture at `to` and the rest of the one at `from`: the edge between
+/// two places (a tunnel's mouth) lies still in the world while the car drives through it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnvMix {
+    /// Animation values, as [`FrameData::env_phase`].
+    pub from: u32,
+    pub to: u32,
+    pub n: [f64; 3],
+    pub d: f64,
+}
+
+impl EnvMix {
+    /// One picture all over.
+    pub const fn only(phase: u32) -> EnvMix {
+        EnvMix { from: phase, to: phase, n: [0.0; 3], d: 0.0 }
+    }
+
+    /// The part of the picture at `to` at a world point.
+    pub fn share(&self, p: [f64; 3]) -> f64 {
+        (self.n[0] * p[0] + self.n[1] * p[1] + self.n[2] * p[2] + self.d).clamp(0.0, 1.0)
+    }
 }
 
 /// [`FrameData::dynamic_dissolve`]: the texels drawn are `(1 - t)` of the picture at the

@@ -914,8 +914,14 @@ fn check_part(m: &Machine, c: &mut Check, frame: u64) {
         } else {
             ([rdi(place + 4), rdi(place + 8), rdi(place + 0xc)], [rdi(place + 0x10), rdi(place + 0x14), rdi(place + 0x18)])
         };
-        let f = Affine::new(rotation(ang.map(|a| a as f64)), pos.map(|v| v as f64));
-        (with_translation(&q14_rotation(ang, &sc), pos), f, if scene { "instance" } else { "model" })
+        // (a wheel to be drawn round: `part` is its level-0 data)
+        let round = scene && crate::roundwheels::marked(part);
+        let f = Affine::new(crate::roundwheels::lowered(rotation(ang.map(|a| a as f64)), round), pos.map(|v| v as f64));
+        let mut own = with_translation(&q14_rotation(ang, &sc), pos);
+        if round {
+            crate::roundwheels::lower(&mut own);
+        }
+        (own, f, if scene { "instance" } else { "model" })
     };
     // engine replica of rec+118h
     let obj_m = with_translation(&q14_rotation(obj_angles, &sc), rel);

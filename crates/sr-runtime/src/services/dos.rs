@@ -29,6 +29,8 @@ pub enum OpenFile {
     Device(u8),
     Host { file: File, writable: bool },
     Cd { entry: DirEntry, pos: u64 },
+    /// A file held in memory (`vfs::set_memory_files`), read-only.
+    Mem { data: std::sync::Arc<[u8]>, pos: u64 },
 }
 
 pub struct Dos {
@@ -272,6 +274,8 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                 (Some(n), _) if n.is_dir() => Err(E_ACCESS),
                 (Some(Node::HostFile(p)), 0) => File::open(p).map(|f| OpenFile::Host { file: f, writable: false }).map_err(|_| E_ACCESS),
                 (Some(Node::CdFile(e)), 0) => Ok(OpenFile::Cd { entry: e.clone(), pos: 0 }),
+                (Some(Node::MemFile(d)), 0) => Ok(OpenFile::Mem { data: d.clone(), pos: 0 }),
+                (Some(Node::MemFile(_)), _) => Err(E_ACCESS),
                 (Some(_), _) => m
                     .vfs
                     .writable(&abs, true)
@@ -319,6 +323,13 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                     }
                     n
                 }
+                Some((OpenFile::Mem { data, pos }, _)) => {
+                    let start = (*pos).min(data.len() as u64) as usize;
+                    let n = (data.len() - start).min(tmp.len());
+                    tmp[..n].copy_from_slice(&data[start..start + n]);
+                    *pos += n as u64;
+                    n
+                }
                 Some((OpenFile::Device(_), _)) => 0,
                 None => {
                     c.fail(E_HANDLE);
@@ -331,7 +342,7 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             if let Some(log) = io_log() {
                 use std::io::Write;
                 let (name, pos) = match m.dos.handles.get(h).and_then(|s| s.as_ref()) {
-                    Some((OpenFile::Cd { pos, .. }, path)) => (path.clone(), *pos - n as u64),
+                    Some((OpenFile::Cd { pos, .. } | OpenFile::Mem { pos, .. }, path)) => (path.clone(), *pos - n as u64),
                     Some((OpenFile::Host { .. }, path)) => (path.clone(), u64::MAX),
                     _ => (String::new(), 0),
                 };
@@ -403,6 +414,16 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                     *pos = np;
                     Some(np)
                 }
+                Some((OpenFile::Mem { data, pos }, _)) => {
+                    let base = match whence {
+                        0 => 0,
+                        1 => *pos as i64,
+                        _ => data.len() as i64,
+                    };
+                    let np = (base + off).max(0) as u64;
+                    *pos = np;
+                    Some(np)
+                }
                 Some((OpenFile::Device(_), _)) => Some(0),
                 None => None,
             };
@@ -420,7 +441,7 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             match m.vfs.lookup(&abs) {
                 Some(n) => {
                     if c.al() == 0 {
-                        let ro = matches!(n, Node::CdFile(_) | Node::CdDir(_)) && abs.starts_with('D');
+                        let ro = (matches!(n, Node::CdFile(_) | Node::CdDir(_)) && abs.starts_with('D')) || matches!(n, Node::MemFile(_));
                         c.set_cx(if n.is_dir() { 0x10 } else { 0x20 } | ro as u16);
                     }
                     c.ok();
@@ -476,6 +497,7 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                     file.try_clone().ok().map(|f| (OpenFile::Host { file: f, writable: *writable }, n.clone()))
                 }
                 Some((OpenFile::Cd { entry, pos }, n)) => Some((OpenFile::Cd { entry: entry.clone(), pos: *pos }, n.clone())),
+                Some((OpenFile::Mem { data, pos }, n)) => Some((OpenFile::Mem { data: data.clone(), pos: *pos }, n.clone())),
                 None => None,
             };
             match dup {

@@ -243,6 +243,8 @@ pub struct Interp {
     pub traps: u64,
     /// Waits for the display (VSync): ready, timed out, seconds waited (diagnostics).
     pub waits: (u64, u64, f64),
+    /// Steps in a row whose only frame was given to the display ahead (`Backend::lend`).
+    lends: u32,
     /// When the next frame may be shown under the frame rate limit.
     next_frame: Option<std::time::Instant>,
 }
@@ -276,6 +278,12 @@ pub fn fps_cap() -> u32 {
     FPS_CAP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a frame rate limit (as the time between frames) holds frames back on a display with this
+/// refresh (`None`: VSync off, or not known).
+fn limits(period: std::time::Duration, refresh: Option<std::time::Duration>) -> bool {
+    refresh.is_none_or(|r| period > r.mul_f64(1.02))
+}
+
 /// The camera pointer: the main view's camera structure while it is drawn (and at the
 /// HUD), the mirror's after the mirror is drawn.
 const CAMERA_PTR: u32 = 0x81e0c;
@@ -304,6 +312,16 @@ pub fn capture_camera(m: &mut Machine) {
     let objects = capture_objects(m);
     m.interp.main_camera = p;
     m.interp.pending = Some((c, objects));
+}
+
+impl Interp {
+    /// Where the object `ptr` is at `alpha` between the last two steps (as `lerp_objects`).
+    pub fn object_at(&self, ptr: u32, alpha: f32) -> Option<[f64; 3]> {
+        let of = |s: &Option<Step>| s.as_ref().and_then(|s| s.objects.iter().find(|o| o.0 == ptr)).map(|o| o.1);
+        let b = of(&self.cur)?;
+        let a = of(&self.prev).filter(|a| (0..3).all(|k| (b[k] - a[k]).abs() <= MAX_MOVE)).unwrap_or(b);
+        Some([0, 1, 2].map(|k| a[k] as f64 + (b[k] - a[k]) as f64 * alpha as f64))
+    }
 }
 
 /// Should the swap of this frame be replaced by interpolated frames?
@@ -442,13 +460,13 @@ fn draw_mirror(m: &mut Machine, camera: &[i32; CAMERA_DWORDS], native: Option<cr
     }
     let (eax, edx, ebx, ecx) = m.interp.mirror_view;
     m.widescreen.force_mirror = true;
-    unsafe { crate::guest::call_guest(m.img.link(SET_VIEW), eax, edx, ebx, ecx) };
+    unsafe { crate::guest::call_guest(m, m.img.link(SET_VIEW), eax, edx, ebx, ecx) };
     m.widescreen.force_mirror = false;
     for (i, v) in camera.iter().enumerate() {
         unsafe { mem::wr32(p + i as u32 * 4, *v as u32) };
     }
     crate::native::frame::set_camera_override(m, native, Some(alpha));
-    unsafe { crate::guest::call_guest(m.img.link(DRAW_WORLD), MIRROR_VIEW, 0, 0, 0) };
+    unsafe { crate::guest::call_guest(m, m.img.link(DRAW_WORLD), MIRROR_VIEW, 0, 0, 0) };
     crate::native::frame::set_camera_override(m, None, None);
 }
 
@@ -473,7 +491,7 @@ fn extra_frame_draw(m: &mut Machine, camera: &[i32; CAMERA_DWORDS], mirror: Opti
     let set_view = m.img.link(SET_VIEW);
     let draw = m.img.link(DRAW_WORLD);
     let cy = m.interp.center_y.max(1);
-    unsafe { crate::guest::call_guest(set_view, 320, 400, cy, 0) };
+    unsafe { crate::guest::call_guest(m, set_view, 320, 400, cy, 0) };
     // the main view's camera, as at the HUD: after the game's frame the camera pointer is
     // left on the rear-view mirror's camera when the mirror is on (written there, the
     // first extra frame drew the world with the step's own camera and the interpolated
@@ -495,9 +513,10 @@ fn extra_frame_draw(m: &mut Machine, camera: &[i32; CAMERA_DWORDS], mirror: Opti
     }
     // the native renderer's main view: the same camera in floating point
     crate::native::frame::set_camera_override(m, Some(native.main), Some(native.alpha));
-    unsafe { crate::guest::call_guest(draw, 0, 0, 0, 0) };
+    unsafe { crate::guest::call_guest(m, draw, 0, 0, 0, 0) };
     crate::native::frame::set_camera_override(m, None, None);
     m.widescreen.force_race = false;
+    crate::signs::between(m, native.alpha);
     let t2 = std::time::Instant::now();
     m.interp.traps += m.stats.traps - traps;
     // the recorded HUD and mirror over it; the mirror drawn again at this frame's time
@@ -607,10 +626,15 @@ pub fn fill(m: &mut Machine) {
         return;
     }
     let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
-    let cap_period = (cap > 0).then(|| std::time::Duration::from_secs_f64(1.0 / cap as f64));
+    // a limit the display keeps by itself (VSync on) is none
+    let display = m.glide.as_ref().and_then(|g| g.backend.next_shown(std::time::Instant::now())).map(|k| k.1);
+    let cap_period = (cap > 0).then(|| std::time::Duration::from_secs_f64(1.0 / cap as f64)).filter(|c| limits(*c, display));
     if cap_period.is_none() {
         m.interp.next_frame = None;
     }
+    // frames follow the display's refreshes: not with a limit of their own, nor on a display (30 Hz)
+    // that takes no more than one a step anyway
+    let paced = |refresh: std::time::Duration| cap_period.is_none() && refresh.as_secs_f64() < 0.9 * period;
     let mut shown = false;
     loop {
         let t0 = std::time::Instant::now();
@@ -640,7 +664,12 @@ pub fn fill(m: &mut Machine) {
         }
         // shown one simulation step late: between the previous and this step, at the time
         // it is expected on screen
-        let shown_at = std::time::Instant::now() + draw_est;
+        let ready_at = std::time::Instant::now() + draw_est;
+        // with VSync on this is known: the frame is a picture of the moment it shows, however long
+        // before it was drawn (two refreshes: a frame is drawn right after one, and waits for the
+        // next one behind the frame before it)
+        let known = m.glide.as_ref().and_then(|g| g.backend.next_shown(ready_at)).filter(|k| paced(k.1));
+        let shown_at = known.and_then(|(t, refresh)| (t + draw_est).checked_sub(refresh * 2)).unwrap_or(ready_at);
         let alpha = ((shown_at - b.at).as_secs_f64() / period).clamp(0.0, 1.0) as f32;
         extra_frame_draw(m, &lerp_camera(&a.camera, &b.camera, alpha), mirror_at(&a, &b, alpha), &lerp_objects(&a.objects, &b.objects, alpha), &native_cameras(&a, &b, alpha));
         let w0 = std::time::Instant::now();
@@ -649,11 +678,20 @@ pub fn fill(m: &mut Machine) {
         m.interp.waits.2 += w0.elapsed().as_secs_f64();
         m.interp.wait_ms.push((w0.elapsed().as_secs_f64() * 1000.0) as f32);
         if !ready {
-            // the display did not take a frame before the game's next one: dropped
-            m.interp.waits.1 += 1;
+            // The display did not take a frame before the game's next step is due: this one waits
+            // behind it and shows while the step runs, or it is dropped (also when nothing else was
+            // shown for two steps: the graphics card is behind, and a queue would only add delay).
+            if known.is_some() && (shown || m.interp.lends < 2) && m.glide.as_mut().is_some_and(|g| g.backend.lend()) {
+                m.interp.lends = if shown { 0 } else { m.interp.lends + 1 };
+                m.interp.waits.0 += 1;
+                present_extra(m);
+            } else {
+                m.interp.waits.1 += 1;
+            }
             break;
         }
         m.interp.waits.0 += 1;
+        m.interp.lends = 0;
         present_extra(m);
         shown = true;
         if let (Some(p), Some(next)) = (cap_period, m.interp.next_frame) {
@@ -669,6 +707,14 @@ pub fn fill(m: &mut Machine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_the_display_keeps_is_none() {
+        let hz = |f: f64| std::time::Duration::from_secs_f64(1.0 / f);
+        assert!(!limits(hz(240.0), Some(hz(143.98))) && !limits(hz(144.0), Some(hz(143.98))) && !limits(hz(144.0), Some(hz(144.4))));
+        assert!(limits(hz(120.0), Some(hz(143.98))) && limits(hz(60.0), Some(hz(75.0))));
+        assert!(limits(hz(240.0), None));
+    }
 
     #[test]
     fn angles_take_the_short_way_round() {

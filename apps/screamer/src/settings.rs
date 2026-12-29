@@ -63,9 +63,23 @@ pub struct Settings {
     pub sfx_volume: f32,
     /// Sound effects mixed as the original driver (11025 Hz) instead of at the full rate.
     pub original_mixing: bool,
+    /// How Rally Japan's song begins (`audio.rally_japan_music`).
+    pub song_start: sr_runtime::japan::song::Start,
     pub input: InputMode,
     pub menu_buttons: bool,
     pub unlock_all: bool,
+    /// A sixth car, the Lancia Stratos (`gameplay.stratos`, `sr_runtime::stratos`); read at
+    /// the start.
+    pub stratos: bool,
+    /// Another car, the Subaru Impreza (`gameplay.impreza`, `sr_runtime::impreza`), with or
+    /// without the Stratos; read at the start.
+    pub impreza: bool,
+    /// An eighth track, Rally Japan (`gameplay.rally_japan`, `sr_runtime::japan`); read at the
+    /// start.
+    pub rally_japan: bool,
+    /// The computer's cars on the original tracks have the drivers made for this version, where those
+    /// have practised (`gameplay.opponents`, `sr_runtime::drivers`); else those of 1997. Read at the start.
+    pub new_drivers: bool,
     /// The races' condition (`gameplay.conditions`): 0 the game's choice (night and fog in
     /// some championship stages), 1 day, 2 night, 3 fog (`sr_runtime::conditions`).
     pub conditions: u8,
@@ -109,9 +123,14 @@ impl Default for Settings {
             music_volume: 1.0,
             sfx_volume: 1.0,
             original_mixing: true,
+            song_start: Default::default(),
             input: InputMode::Auto,
             menu_buttons: true,
             unlock_all: false,
+            stratos: true,
+            impreza: true,
+            rally_japan: true,
+            new_drivers: true,
             conditions: 0,
             simulation_rate: 33,
             pad: PadSettings::default(),
@@ -321,6 +340,9 @@ impl Settings {
              sfx_volume = {}\n\
              ; sound effects: original (mixed at 11025 Hz like the 1997 sound driver) or full (44.1 kHz)\n\
              mixing = {}\n\
+             ; Rally Japan's own song: beat (its beat comes in with GO!), go (starts at GO!) or\n\
+             ; countdown (starts with the countdown, like the other tracks' music)\n\
+             rally_japan_music = {}\n\
              \n\
              [controls]\n\
              ; auto: controller if one is connected at startup, otherwise keyboard; or keyboard / controller.\n\
@@ -334,6 +356,15 @@ impl Settings {
              [gameplay]\n\
              ; all tracks and cars selectable; your saved progress is not changed\n\
              unlock_all = {}\n\
+             ; a sixth car, the Lancia Stratos (applies after a restart)\n\
+             stratos = {}\n\
+             ; another car, the Subaru Impreza (applies after a restart)\n\
+             impreza = {}\n\
+             ; an eighth track, Rally Japan (applies after a restart)\n\
+             rally_japan = {}\n\
+             ; the computer's cars on the original tracks: new (they have practised every track named in\n\
+             ; the tracks folder's .laps files) or 1997 (the original drivers); applies after a restart\n\
+             opponents = {}\n\
              ; races at night or in fog: game (as the game chooses: some championship stages), day, night\n\
              ; or fog (every race; changes at once, mid-race too; Stadium has no night)\n\
              conditions = {}\n\
@@ -392,9 +423,14 @@ impl Settings {
             pct(self.music_volume),
             pct(self.sfx_volume),
             if self.original_mixing { "original" } else { "full" },
+            self.song_start.key(),
             on_off(self.menu_buttons),
             p.vibration.key(),
             on_off(self.unlock_all),
+            on_off(self.stratos),
+            on_off(self.impreza),
+            on_off(self.rally_japan),
+            if self.new_drivers { "new" } else { "1997" },
             ["game", "day", "night", "fog"][self.conditions.min(3) as usize],
             self.simulation_rate,
             sources(&p.steer),
@@ -552,6 +588,7 @@ impl Settings {
                 }
                 .map(|o| s.original_mixing = o)
                 .is_some(),
+                "audio.rally_japan_music" => sr_runtime::japan::song::Start::parse(v).map(|g| s.song_start = g).is_some(),
                 "controls.input" => match v.to_ascii_lowercase().as_str() {
                     "auto" => Some(InputMode::Auto),
                     "keyboard" => Some(InputMode::Keyboard),
@@ -563,6 +600,16 @@ impl Settings {
                 "controls.menu_buttons" => flag().map(|b| s.menu_buttons = b).is_some(),
                 "controls.vibration" => sr_input::rumble::Level::parse(v).map(|l| p.vibration = l).is_some(),
                 "gameplay.unlock_all" => flag().map(|b| s.unlock_all = b).is_some(),
+                "gameplay.stratos" => flag().map(|b| s.stratos = b).is_some(),
+                "gameplay.impreza" => flag().map(|b| s.impreza = b).is_some(),
+                "gameplay.rally_japan" => flag().map(|b| s.rally_japan = b).is_some(),
+                "gameplay.opponents" => match v.to_ascii_lowercase().as_str() {
+                    "new" => Some(true),
+                    "1997" => Some(false),
+                    _ => None,
+                }
+                .map(|b| s.new_drivers = b)
+                .is_some(),
                 "gameplay.conditions" => match v.to_ascii_lowercase().as_str() {
                     "game" | "auto" => Some(0),
                     "day" => Some(1),
@@ -677,10 +724,35 @@ impl Settings {
         (s, warn)
     }
 
-    /// Load `path`, creating it with defaults if missing.
+    /// Load `path`, creating it with defaults if missing. A file that is there is never lost: one
+    /// that cannot be read stays as it is ([`unread`]), one saved in another encoding than UTF-8 is
+    /// read as far as it goes, with a copy of it beside.
     pub fn load(path: &Path) -> (Settings, Vec<String>) {
-        match std::fs::read_to_string(path) {
-            Ok(t) => Settings::parse(&t),
+        // (a backup or a virus scanner may have it for a moment)
+        let mut file = std::fs::read(path);
+        for _ in 0..10 {
+            if !file.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            file = std::fs::read(path);
+        }
+        match file {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(t) => Settings::parse(&t),
+                Err(e) => {
+                    let copy = path.with_extension("bad");
+                    let kept = std::fs::write(&copy, e.as_bytes()).is_ok();
+                    let (s, mut warn) = Settings::parse(&String::from_utf8_lossy(e.as_bytes()));
+                    let kept = if kept { format!(" (kept as {})", copy.display()) } else { String::new() };
+                    warn.push(format!("{} is not saved as UTF-8{kept}: letters with accents, for example in the game's path, are lost", path.display()));
+                    (s, warn)
+                }
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                *UNREAD.lock().unwrap() = Some(path.to_path_buf());
+                (Settings::default(), vec![format!("cannot read {}: {e}: the default settings are used", path.display())])
+            }
             Err(_) => {
                 let s = Settings::default();
                 let mut warn = Vec::new();
@@ -694,6 +766,27 @@ impl Settings {
             }
         }
     }
+
+    /// Write the file: beside it first, so that there is always a whole one. One that could not be
+    /// read is the player's, and nobody has seen what is in it: a copy of it stays, or it is not
+    /// written.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if unread(path) {
+            std::fs::copy(path, path.with_extension("bad"))?;
+        }
+        let new = path.with_extension("tmp");
+        std::fs::write(&new, self.to_ini())?;
+        std::fs::rename(&new, path)?;
+        UNREAD.lock().unwrap().take_if(|p| p == path);
+        Ok(())
+    }
+}
+
+/// The settings file of this session, if it is there but could not be read.
+static UNREAD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn unread(path: &Path) -> bool {
+    UNREAD.lock().unwrap().as_deref() == Some(path)
 }
 
 #[cfg(test)]
@@ -706,6 +799,39 @@ mod tests {
         let (s, warn) = Settings::parse(&d.to_ini());
         assert!(warn.is_empty(), "{warn:?}");
         assert_eq!(s.to_ini(), d.to_ini());
+    }
+
+    #[test]
+    fn a_file_that_is_there_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("sr-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        // missing: made
+        let (s, warn) = Settings::load(&path);
+        assert!(warn.is_empty() && s.stratos);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), s.to_ini());
+        // saved in ANSI by an editor
+        let ansi = b"[game]\r\npath = C:\\Giochi\\Citt\xe0\r\n[gameplay]\r\nstratos = off\r\n";
+        std::fs::write(&path, ansi).unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert!(!s.stratos && s.game.is_some());
+        assert_eq!(warn.len(), 1, "{warn:?}");
+        assert_eq!(std::fs::read(dir.join("settings.bad")).unwrap(), ansi);
+        // held by another program
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert!(warn[0].contains("cannot read") && unread(&path), "{warn:?}");
+        std::fs::remove_file(dir.join("settings.bad")).unwrap();
+        // (changed in the game's own menu: not while nobody can copy it)
+        assert!(s.save(&path).is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), ansi);
+        s.save(&path).unwrap();
+        assert_eq!(std::fs::read(dir.join("settings.bad")).unwrap(), ansi);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), s.to_ini());
+        assert!(!unread(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -733,6 +859,30 @@ mod tests {
         assert_eq!(s.pad.brake.len(), 2);
         assert_eq!(s.music_volume, 1.0);
         assert_eq!(warn.len(), 2, "{warn:?}");
+    }
+
+    /// The two extra cars and the extra track: part of the game (on by default), each with its
+    /// own key.
+    #[test]
+    fn extra_cars_and_track() {
+        let d = Settings::default();
+        assert!(d.stratos && d.impreza && d.rally_japan);
+        for key in ["stratos", "impreza", "rally_japan"] {
+            assert!(d.to_ini().contains(&format!("\n{key} = on\n")), "{key}");
+        }
+        for n in 0..8 {
+            let (stratos, impreza, rally_japan) = (n & 1 != 0, n & 2 != 0, n & 4 != 0);
+            let (s, warn) = Settings::parse(&Settings { stratos, impreza, rally_japan, ..Settings::default() }.to_ini());
+            assert!(warn.is_empty(), "{warn:?}");
+            assert_eq!((s.stratos, s.impreza, s.rally_japan), (stratos, impreza, rally_japan));
+        }
+        // who drives the computer's cars
+        assert!(d.new_drivers && d.to_ini().contains("\nopponents = new\n"));
+        let (s, warn) = Settings::parse(&Settings { new_drivers: false, ..Settings::default() }.to_ini());
+        assert!(warn.is_empty() && !s.new_drivers, "{warn:?}");
+        // a file from before them: what it says stays, what it does not know is there
+        let (s, warn) = Settings::parse("[gameplay]\nstratos = off\n");
+        assert!(warn.is_empty() && !s.stratos && s.impreza && s.rally_japan, "{warn:?}");
     }
 
     #[test]
@@ -798,6 +948,10 @@ mod tests {
         let (s, warn) = Settings::parse("[graphics]\ndraw_distance = 150\nvisibility = everything\n");
         assert!(s.visibility == 1 && warn.is_empty(), "{warn:?}");
         // camera collision: on by default, a plain on / off
+        for song_start in sr_runtime::japan::song::Start::ALL {
+            let (s, warn) = Settings::parse(&Settings { song_start, ..Settings::default() }.to_ini());
+            assert!(s.song_start == song_start && warn.is_empty(), "{song_start:?} {warn:?}");
+        }
         assert!(Settings::default().camera_collision && Settings::default().to_ini().contains("camera_collision = on"));
         let (s, warn) = Settings::parse("[graphics]\ncamera_collision = off\n");
         assert!(!s.camera_collision && warn.is_empty() && s.to_ini().contains("camera_collision = off"));

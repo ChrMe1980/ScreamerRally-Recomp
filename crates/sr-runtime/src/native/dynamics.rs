@@ -23,7 +23,7 @@
 //!   slot's own highest level, which can draw both versions of a model).
 //! * **Animation and reflections**: `phase` = the engine's `[7bb94]` from +20h (car states,
 //!   smoke frames); `scroll` = the reflection offsets: the game's `bb380` adds, the first
-//!   time per frame a reflective part of the object is drawn, 0.008 x the object's
+//!   time per frame a reflective part of the object is drawn, `[bb7e8]` x the object's
 //!   displacement since then rotated by the view's float camera matrix (`82420`) to the
 //!   accumulators at +30h / +38h and saves the position at +24h..+2Ch; with the game's
 //!   drawing skipped this module does that update (same arithmetic, same fields).
@@ -33,8 +33,9 @@
 //!   orientations as rotations (objects slerped; parts as a wheel's steering, camber and
 //!   spin, [`lerp_part`]), not angle by angle (the game's angle triples switch between two
 //!   equivalent forms as a wheel spins: angle by angle the wheels tumbled). The smoke and
-//!   dust puffs (fixed in place, only their animation grows) dissolve between the two steps'
-//!   pictures, fading in when new and out when gone (`FrameData::dynamic_dissolve`).
+//!   dust puffs (fixed in place, only their animation grows) are in between in their films, which
+//!   have pictures between the game's (`crate::puffmotion`), fading in when new and out when gone
+//!   (`FrameData::dynamic_dissolve`).
 //! * **Smoke over cars**: the game draws its scene instances far to near by distance (no
 //!   depth buffer), so a puff nearer than a car's position covers the car:
 //!   `FrameData::dynamic_order` gives the cars their places and each puff the first place
@@ -79,7 +80,8 @@ const LOD_NEAR: u32 = 0x81e60;
 const LOD_FAR: u32 = 0x81e64;
 /// The view's camera rotation as floats (`82338`; `bb380` reads it for the scroll).
 const CAMERA_FLOATS: u32 = 0x82420;
-/// The scroll rate (`bb51c`: 0.008).
+/// The scroll rate (read at `bb51c`): 0.002 in a race, 0.03 in Arizona's gorge (`crate::tunnels`;
+/// the 0.008 of the file is overwritten at the first step).
 const SCROLL_RATE: u32 = 0xbb7e8;
 /// Part data +18h: the part has reflection coordinates (`7aca2` calls `bb380`).
 const REFLECT_FLAG: u32 = 0x2000;
@@ -146,6 +148,8 @@ pub struct Slot {
     pub farther: f64,
     /// Per level: the part has reflection coordinates (part data +18h bit 2000h).
     pub reflect: [bool; 3],
+    /// A wheel to be drawn round (`crate::roundwheels`).
+    pub round: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,7 +210,7 @@ fn rd32(a: u32) -> u32 {
 
 /// The scene-table models of the race: kinds from the scene table, parts and levels from
 /// the models, meshes from the scene build.
-fn read_models(m: &Machine, part_meshes: &[PartMesh]) -> HashMap<u32, Model> {
+pub(crate) fn read_models(m: &Machine, part_meshes: &[PartMesh]) -> HashMap<u32, Model> {
     let mut kinds: HashMap<u32, Kind> = HashMap::new();
     let base = m.img.link(SCENE);
     for i in 0..1024u32 {
@@ -249,6 +253,7 @@ fn read_models(m: &Machine, part_meshes: &[PartMesh]) -> HashMap<u32, Model> {
                 slot.centre = [c(0), c(1), c(2)];
                 let n = unsafe { mem::slice(data0 + 0x68, 4) };
                 slot.farther = name_farther([n[0], n[1], n[2], n[3]]);
+                slot.round = crate::roundwheels::marked(data0);
             }
             for l in 0..3u32 {
                 if off(l) != 0 {
@@ -288,9 +293,14 @@ pub struct InstState {
     pub wheel: Vec<[f64; 3]>,
     /// Reflection accumulators +30h, +34h, +38h (floats).
     pub acc: [f32; 3],
+    /// +3Ch: the picture its reflective surfaces show (`FrameData::env_phase`'s unit).
+    pub env: u32,
+    /// A puff's road kind id where it is known (`crate::puffs`).
+    pub surface: Option<u8>,
 }
 
-fn read_inst(r: &mut super::world::Reader, addr: u32, parts: usize) -> Option<InstState> {
+/// `surfaces`: the puffs' road kinds (`crate::puffs`).
+fn read_inst(r: &mut super::world::Reader, addr: u32, parts: usize, surfaces: &HashMap<u32, u8>) -> Option<InstState> {
     if !r.ok(addr, 0x40 + 0x20 * parts as u32) {
         return None;
     }
@@ -311,6 +321,8 @@ fn read_inst(r: &mut super::world::Reader, addr: u32, parts: usize) -> Option<In
         wheel: p.iter().map(|(a, _)| if *a == [0.0; 3] { [0.0; 3] } else { wheel_angles(&rotation(*a)) }).collect(),
         parts: p,
         acc: [f(0x30), f(0x34), f(0x38)],
+        env: rd32(addr + 0x3c),
+        surface: surfaces.get(&addr).copied(),
     })
 }
 
@@ -564,11 +576,13 @@ pub fn billboard_angles(inst: [f64; 3], cam: [f64; 3]) -> [f64; 3] {
     [(inst[0] - cam[0]).rem_euclid(2048.0), (-(inst[1] - cam[1] + 1024.0)).rem_euclid(2048.0), 2047.0 - cam[2]]
 }
 
-/// Model -> world of part `slot` of an instance seen from a camera with angles `cam`.
-pub fn part_transform(s: &InstState, slot: usize, cam: [f64; 3]) -> Affine {
+/// Model -> world of part `slot` of an instance seen from a camera with angles `cam`; `round`:
+/// the part is a wheel to be drawn round (`crate::roundwheels`).
+pub fn part_transform(s: &InstState, slot: usize, round: bool, cam: [f64; 3]) -> Affine {
     let angles = if s.flags & BILLBOARD != 0 { billboard_angles(s.angles, cam) } else { s.angles };
     let (pa, pp) = s.parts.get(slot).copied().unwrap_or(([0.0; 3], [0.0; 3]));
-    Affine::new(rotation(angles), s.pos).after(&Affine::new(rotation(pa), pp))
+    let own = crate::roundwheels::lowered(rotation(pa), round);
+    Affine::new(rotation(angles), s.pos).after(&Affine::new(own, pp))
 }
 
 /// The engine's object cull (`81fbc`'s distance test, then `82130`) in floating point: the
@@ -656,6 +670,24 @@ pub fn same_puff(a: &InstState, b: &InstState) -> bool {
     a.model == b.model && b.anim >= a.anim && (0..3).all(|k| (b.pos[k] - a.pos[k]).abs() <= MAX_MOVE)
 }
 
+/// How far a puff's animation goes in a step.
+const PUFF_STEP: i32 = 0xcab;
+
+/// A puff not there at the step before, `t` of the way to its first step `sb`: its film from the
+/// start (that step's picture at the step), fading in.
+fn puff_comes(sb: &InstState, t: f64) -> (InstState, super::scene::Dissolve) {
+    let s = InstState { anim: (sb.anim as f64 * t).round() as i32, ..sb.clone() };
+    let d = puff_dissolve(None, Some(&s), t);
+    (s, d)
+}
+
+/// A puff gone after its last step `sa`, `t` of a step later: its film goes on, fading out.
+fn puff_goes(sa: &InstState, t: f64) -> (InstState, super::scene::Dissolve) {
+    let s = InstState { anim: (sa.anim as f64 + PUFF_STEP as f64 * t).round().min(0xffff as f64) as i32, ..sa.clone() };
+    let d = puff_dissolve(Some(&s), None, t);
+    (s, d)
+}
+
 /// A puff's picture between two steps ([`super::scene::Dissolve`]): `a` / `b` its state at
 /// the earlier / later step when it is drawn there.
 pub fn puff_dissolve(a: Option<&InstState>, b: Option<&InstState>, t: f64) -> super::scene::Dissolve {
@@ -711,6 +743,8 @@ pub struct Dynamics {
     /// Per part mesh: its box in the part's space (lowest, highest corner), for the
     /// detector's bases.
     boxes: HashMap<u32, ([f32; 3], [f32; 3])>,
+    /// The puffs' meshes in each surface's colour (`SceneBuild::puff_meshes`).
+    puffs: HashMap<(u32, u8), u32>,
     /// The player's car (instance A) at the last game frame, and that frame.
     player: (u64, Option<u32>),
 }
@@ -745,11 +779,25 @@ pub struct DynOut {
     pub order: Vec<u8>,
     /// `FrameData::dynamic_dissolve` (interpolated frames with puffs; empty: none).
     pub dissolve: Vec<super::scene::Dissolve>,
+    /// `FrameData::dynamic_env` (races: a track with tunnels, or cars whose pictures are not
+    /// the player's; empty: none).
+    pub env: Vec<super::scene::EnvMix>,
+}
+
+/// Each object's reflection picture where the game gave the cars different ones: in Arizona's
+/// gorge a car's windows show rock by the road under that car (`266cc`, run for every car at
+/// every step; `docs/re/native/dynamics.md`, "Reflections"). `cars`: per object, a car's own
+/// value (instance +3Ch), `None` for anything else, which keeps `frame`, the picture of the
+/// whole frame (`FrameData::env_phase`, the player's car's). `None`: every car's is `frame`
+/// (always so on the other tracks), nothing to send.
+fn own_pictures(cars: &[Option<u32>], frame: u32) -> Option<Vec<super::scene::EnvMix>> {
+    cars.iter().flatten().any(|&v| v != frame).then(|| cars.iter().map(|v| super::scene::EnvMix::only(v.unwrap_or(frame))).collect())
 }
 
 /// `SR_SMOKE=...` (diagnostics, comma-separated): `noorder` (puffs over cars by the decal
 /// rule, as before 2026-11-21), `nodissolve` (puffs switch pictures at the steps), `hide`
-/// (no puffs drawn: with a run that draws them, the puffs' own pixels).
+/// (no puffs drawn: with a run that draws them, the puffs' own pixels), `game` (without the
+/// pictures between the game's, `crate::puffmotion`; read in `extract`).
 fn smoke_opts() -> (bool, bool, bool) {
     static O: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
     *O.get_or_init(|| {
@@ -784,7 +832,7 @@ impl Dynamics {
                 boxes.insert(p.mesh, b);
             }
         }
-        let d = Dynamics { models, vis: super::dynvis::DynVis::new(ground), boxes, ..Default::default() };
+        let d = Dynamics { models, vis: super::dynvis::DynVis::new(ground), boxes, puffs: build.puff_meshes.clone(), ..Default::default() };
         crate::info!("native dynamics: {} scene-table models ({}), {} part meshes", d.models.len(), d.summary(), part_meshes.len());
         if info_on() {
             for l in d.describe().lines() {
@@ -1003,7 +1051,7 @@ fn car_polys(m: &Machine, md: &Model, s: &InstState, reversed: &mut Vec<String>)
         let Some(verts) = world::vertices(&mut r, md.addr.wrapping_add(part.verts)) else { continue };
         let Some((records, _)) = world::polygons(&mut r, &part) else { continue };
         let (pa, pp) = s.parts.get(slot).copied().unwrap_or(([0.0; 3], [0.0; 3]));
-        let xf = Affine::new(rotation(pa), pp);
+        let xf = Affine::new(crate::roundwheels::lowered(rotation(pa), sl.round), pp);
         for rec in records {
             let Some((mat, offs)) = world::polygon(&mut r, rec) else { continue };
             let ty = rd32(poly_base.wrapping_add(mat as i16 as i32 as u32));
@@ -1140,6 +1188,8 @@ pub struct ViewCtx<'a> {
     /// fades' clock (simulation steps) and the frame's backing tag. `None`: the menus' scenes
     /// (every object drawn).
     pub race: Option<RaceCtx<'a>>,
+    /// The frame's `FrameData::env_phase` (the player's car's picture).
+    pub env_phase: u32,
 }
 
 /// [`ViewCtx::race`].
@@ -1209,15 +1259,21 @@ impl Dynamics {
         let list = instance_list(m, &mut r);
         let frame = crate::glide::FRAME.load(std::sync::atomic::Ordering::Relaxed);
         let checking = check_cfg().is_some();
+        // (the check compares with what the engine draws)
+        let wheels = if ctx.extra || checking { Vec::new() } else { super::wheels::cars(m, ctx.race.is_some()) };
         if !ctx.extra {
             // a simulation step's own drawing: keep its instances (once per game frame)
             if self.cur.as_ref().is_none_or(|c| c.frame != frame) {
                 let mut step = Step { frame, insts: HashMap::new(), list: list.clone() };
                 for &(a, _) in &list {
                     let parts = r.ok(a, 4).then(|| self.models.get(&rd32(a)).map_or(1, |md| md.slots.len().max(1))).unwrap_or(1);
-                    if let Some(s) = read_inst(&mut r, a, parts) {
+                    if let Some(mut s) = read_inst(&mut r, a, parts, &m.native.puff_kinds) {
+                        super::wheels::on_the_road(&wheels, &mut s);
                         step.insts.insert(a, s);
                     }
+                }
+                if super::wheels::log_on() && ctx.race.is_some() {
+                    super::wheels::log(m, frame, |i| step.insts.get(&i), |p| self.vis.height(p));
                 }
                 if checking {
                     check_scroll(self, &step);
@@ -1263,7 +1319,8 @@ impl Dynamics {
                 // them now (the reflection accumulators stay this module's)
                 for &(a, _) in &list {
                     let parts = r.ok(a, 4).then(|| self.models.get(&rd32(a)).map_or(1, |md| md.slots.len().max(1))).unwrap_or(1);
-                    if let Some(mut s) = read_inst(&mut r, a, parts) {
+                    if let Some(mut s) = read_inst(&mut r, a, parts, &m.native.puff_kinds) {
+                        super::wheels::on_the_road(&wheels, &mut s);
                         if let Some(old) = cur.insts.get(&a) {
                             s.acc = old.acc;
                         }
@@ -1329,14 +1386,14 @@ impl Dynamics {
             let Some(md) = self.models.get(&sb.model) else { continue };
             let (s, dissolve) = match lerp {
                 // puffs (`docs/re/native/dynamics.md`, "Smoke"): the same puff as at the last
-                // step (drawn there): its picture dissolves from that step's frame to this
-                // one's; a new one fades in (the game shows it from this step)
+                // step (drawn there) is in between in its film (`crate::puffmotion`); a new one
+                // fades in (the game shows it from this step)
                 Some((p, t)) if md.kind == Kind::Smoke && dissolve_on => match p.drawn(a).filter(|sa| same_puff(sa, sb)) {
                     Some(sa) => {
                         self.stats.interpolated += 1;
-                        (lerp_inst(sa, sb, t, true, &self.spins), puff_dissolve(Some(sa), Some(sb), t))
+                        (lerp_inst(sa, sb, t, true, &self.spins), super::scene::Dissolve::NONE)
                     }
-                    None => (sb.clone(), puff_dissolve(None, Some(sb), t)),
+                    None => puff_comes(sb, t),
                 },
                 Some((p, t)) => match p.insts.get(&a) {
                     Some(sa) => {
@@ -1362,7 +1419,8 @@ impl Dynamics {
                 let Some(md) = self.models.get(&sa.model).filter(|md| md.kind == Kind::Smoke) else { continue };
                 let still = list.iter().any(|&(e, d)| e == a && d) && cur.insts.get(&a).is_some_and(|sb| same_puff(sa, sb));
                 if !still {
-                    entries.push((a ^ 1, sa.clone(), md, puff_dissolve(Some(sa), None, t)));
+                    let (s, d) = puff_goes(sa, t);
+                    entries.push((a ^ 1, s, md, d));
                 }
             }
         }
@@ -1378,6 +1436,8 @@ impl Dynamics {
             }
         }
         let mut dissolves: Vec<super::scene::Dissolve> = Vec::new();
+        // the picture in each object's windows as the game set it (`own_pictures`)
+        let mut pictures: Vec<Option<u32>> = Vec::with_capacity(entries.len());
         for (a, s, md, dissolve) in entries {
             let finest = md.finest();
             let scroll = scroll_of(s.acc, !ctx.extra);
@@ -1387,8 +1447,9 @@ impl Dynamics {
             let oi = objs.len() as u32;
             objs.push(super::dynvis::Obj { addr: a, kind: md.kind, pos: s.pos, radius: md.radius, heights: None });
             dissolves.push(dissolve);
+            pictures.push((md.kind == Kind::Car).then_some(s.env));
             for (slot, sl) in md.slots.iter().enumerate() {
-                let xf = part_transform(&s, slot, ctx.cam.angles);
+                let xf = part_transform(&s, slot, sl.round, ctx.cam.angles);
                 let level = if maximum {
                     match finest {
                         Some(l) => l,
@@ -1407,7 +1468,9 @@ impl Dynamics {
                     self.stats.stand_ins += 1;
                 }
                 self.stats.parts += 1;
-                out.push((draw_rank(md.kind), Instance { mesh, transform: to_transform(&xf), phase, scroll }, oi));
+                // a puff in the colour of the surface it comes from (a new track)
+                let drawn = s.surface.and_then(|k| self.puffs.get(&(mesh, k)).copied()).unwrap_or(mesh);
+                out.push((draw_rank(md.kind), Instance { mesh: drawn, transform: to_transform(&xf), phase, scroll }, oi));
                 if let Some(b) = self.boxes.get(&mesh).filter(|_| test) {
                     // the part's box in world height: its lowest and highest corner
                     let o = &mut objs[oi as usize];
@@ -1526,6 +1589,14 @@ impl Dynamics {
             backing: if tests.is_empty() { Vec::new() } else { out.iter().map(|i| tests.get(i.2 as usize).copied().unwrap_or_default()).collect() },
             dissolve: if dissolves.iter().any(|d| d.active()) { out.iter().map(|i| dissolves[i.2 as usize]).collect() } else { Vec::new() },
             order,
+            // a track's tunnels (`crate::tunnels`): each car's windows by its own place
+            env: if ctx.race.is_some() && crate::tunnels::on() {
+                out.iter().map(|i| objs[i.2 as usize]).map(|o| if o.kind == Kind::Car { crate::tunnels::glass(o.pos) } else { Default::default() }).collect()
+            } else if ctx.race.is_some() {
+                own_pictures(&pictures, ctx.env_phase).map_or(Vec::new(), |p| out.iter().map(|i| p[i.2 as usize]).collect())
+            } else {
+                Vec::new()
+            },
             instances: out.into_iter().map(|i| i.1).collect(),
         }
     }
@@ -1550,7 +1621,7 @@ impl Dynamics {
                 let level = if maximum {
                     md.finest()
                 } else {
-                    let c = part_transform(s, slot, ctx.cam.angles).apply(sl.centre);
+                    let c = part_transform(s, slot, sl.round, ctx.cam.angles).apply(sl.centre);
                     let dist = ((c[0] - ctx.cam.pos[0]).powi(2) + (c[1] - ctx.cam.pos[1]).powi(2) + (c[2] - ctx.cam.pos[2]).powi(2)).sqrt();
                     Some(game_level(dist, thresholds.0, thresholds.1, ctx.mirror))
                 };
@@ -1578,6 +1649,8 @@ impl Dynamics {
             if d == [0; 3] {
                 continue;
             }
+            // (on a track with tunnels each car at the speed of its own place)
+            let rate = if md.kind == Kind::Car && crate::tunnels::on() { crate::tunnels::scroll_rate(s.pos) } else { rate };
             let acc = scroll_update(acc, d, &cam, rate);
             if checking {
                 self.shadow.insert(a, (acc, pos));
@@ -1834,7 +1907,7 @@ fn check_part(m: &mut Machine, _f: &mut HookFrame, tramp: u32) -> HookResult {
     let cam_pos = [rd32(cam + 0xc) as i32 as f64, rd32(cam + 0x10) as i32 as f64, rd32(cam + 0x14) as i32 as f64];
     // a billboard's placement depends on the view's camera: recompute it for this view
     let xf = match d.cur.as_ref().and_then(|s| s.insts.get(&inst)) {
-        Some(s) if s.flags & BILLBOARD != 0 => part_transform(s, slot as usize, cam_angles),
+        Some(s) if s.flags & BILLBOARD != 0 => part_transform(s, slot as usize, false, cam_angles),
         _ => p.xf,
     };
     let to_view = world_to_view(cam_pos, cam_angles);
@@ -2079,14 +2152,14 @@ mod tests {
     }
 
     fn inst(pos: [f64; 3], angles: [f64; 3], parts: Vec<([f64; 3], [f64; 3])>) -> InstState {
-        InstState { addr: 0x1000, model: 7, flags: 0, pos, angles, anim: -1, parts, wheel: Vec::new(), acc: [0.0; 3] }
+        InstState { addr: 0x1000, model: 7, flags: 0, pos, angles, anim: -1, parts, wheel: Vec::new(), acc: [0.0; 3], env: 0, surface: None }
     }
 
     #[test]
     fn parts_are_placed_as_topic_d() {
         // world = Ro (Rp v + tp) + po: transforms.rs's recipe with the part from instance B
         let s = inst([-60231.0, -156.0, 10994.0], [4.0, 1549.0, 2044.0], vec![([0.0; 3], [0.0; 3]), ([2043.0, 9.0, 0.0], [210.0, 112.0, -408.0])]);
-        let xf = part_transform(&s, 1, [0.0; 3]);
+        let xf = part_transform(&s, 1, false, [0.0; 3]);
         let d = part_to_world(s.pos, s.angles, &Affine::new(rotation([2043.0, 9.0, 0.0]), [210.0, 112.0, -408.0]));
         for v in [[0.0, 102.0, -42.0], [-280.0, 279.0, -433.0]] {
             let (a, b) = (xf.apply(v), d.apply(v));
@@ -2104,6 +2177,26 @@ mod tests {
     }
 
     #[test]
+    fn round_wheels_are_lower_not_shorter() {
+        // a wheel turned by a quarter and more, on a car that turns and leans
+        for spin in [0.0, 200.0, 512.0, 777.0] {
+            let place = [221.0, 91.0, -433.0];
+            let s = inst([500.0, 20.0, -900.0], [30.0, 300.0, 2040.0], vec![([spin, 60.0, 0.0], place)]);
+            let car = Affine::new(rotation(s.angles), s.pos);
+            let own = Affine::new(rotation([spin, 60.0, 0.0]), place);
+            let xf = part_transform(&s, 0, true, [0.0; 3]);
+            for v in [[0.0, 109.0, 0.0], [83.0, -40.0, 101.0]] {
+                let mut p = own.apply(v);
+                p[1] = place[1] + (p[1] - place[1]) / 1.2;
+                let (a, b) = (xf.apply(v), car.apply(p));
+                for k in 0..3 {
+                    assert!((a[k] - b[k]).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn billboards_face_the_camera() {
         // the integer formula of transforms.rs for whole angles
         let cam = [1950, 1543, 44];
@@ -2115,7 +2208,7 @@ mod tests {
         let mut s = inst([1000.0, 0.0, -5000.0], [0.0; 3], vec![([0.0; 3], [0.0; 3])]);
         s.flags = BILLBOARD;
         for cam in [[0.0, 0.0, 0.0], [0.0, 512.0, 0.0], [1948.0, 1000.0, 0.0]] {
-            let xf = part_transform(&s, 0, cam);
+            let xf = part_transform(&s, 0, false, cam);
             let r = rotation(cam);
             // camera forward (world) = -Rc[:, 2]; the billboard's z axis = xf.r[:, 2]
             let dot: f64 = (0..3).map(|k| -r[k][2] * xf.r[k][2]).sum();
@@ -2187,6 +2280,22 @@ mod tests {
         assert_eq!((d.from, d.to, d.t), (Some(phase_of(0xcab)), Some(phase_of(0x1956)), 0.25));
         assert!(puff_dissolve(None, Some(&b), 0.5).active() && puff_dissolve(Some(&a), None, 0.5).active());
         assert!(!crate::native::scene::Dissolve::NONE.active());
+        // its film runs on evenly from the frame before its first step to the one after its last
+        let spins = Default::default();
+        let mut last = -1;
+        for i in 0..=30 {
+            let t = (i % 10) as f64 / 10.0;
+            let (s, d) = match i / 10 {
+                0 => puff_comes(&a, t),
+                1 => (lerp_inst(&a, &b, t, true, &spins), crate::native::scene::Dissolve::NONE),
+                _ => puff_goes(&b, if i == 30 { 1.0 } else { t }),
+            };
+            let want = 0xcab as f64 * i as f64 / 10.0;
+            assert!((s.anim as f64 - want).abs() <= 1.0 && s.anim > last, "{i}: {} for {want}", s.anim);
+            assert_eq!(s.pos, a.pos);
+            assert_eq!(d.active(), i / 10 != 1, "{i}");
+            last = s.anim;
+        }
     }
 
     /// The game's other triple for the same orientation (as its wheels flip to it).
@@ -2303,7 +2412,7 @@ mod tests {
         let (a, b) = (car(0.0, 300.0, 11.0), car(-400.0, 300.0 + 400.0 * k, 14.0));
         let rates = SpinRates::default();
         let n = 200_000;
-        let place = |s: &InstState| (0..s.parts.len()).map(|i| part_transform(s, i, [0.0; 3]).t[0]).sum::<f64>();
+        let place = |s: &InstState| (0..s.parts.len()).map(|i| part_transform(s, i, false, [0.0; 3]).t[0]).sum::<f64>();
         let t0 = std::time::Instant::now();
         let mut acc = 0.0;
         for i in 0..n {
@@ -2323,6 +2432,35 @@ mod tests {
         }
         let before = t1.elapsed().as_secs_f64() / n as f64;
         println!("a car in an interpolated frame: {:.2} us now, {:.2} us angle by angle ({acc:.0})", now * 1e6, before * 1e6);
+    }
+
+    #[test]
+    fn each_car_shows_its_own_picture() {
+        use super::super::scene::EnvMix;
+        // the cars' instances as the game leaves them (27111: car +C84h to +3Ch): the
+        // player's outside Arizona's gorge, a computer's car in it
+        let instance = |x: i32, picture: u32| {
+            let mut w = [0u32; 0x18];
+            (w[0], w[2], w[0x3c / 4]) = (7, x as u32, picture);
+            w
+        };
+        let (player, other) = (instance(0, 0), instance(-9000, 0x8000));
+        let read = |w: &[u32; 0x18]| read_inst(&mut Default::default(), w.as_ptr() as u32, 1, &HashMap::new()).unwrap();
+        let (p, o) = (read(&player), read(&other));
+        assert_eq!((p.env, o.env, o.pos[0]), (0, 0x8000, -9000.0));
+        // player, a shadow, the other car: each car its own, the rest the player's
+        let (sky, rock) = (EnvMix::only(0), EnvMix::only(0x8000));
+        assert_eq!(own_pictures(&[Some(p.env), None, Some(o.env)], p.env), Some(vec![sky, sky, rock]));
+        // the player in, the other out; the mirror, where the player's own car is not drawn
+        assert_eq!(own_pictures(&[Some(0x8000), None, Some(0)], 0x8000), Some(vec![rock, rock, sky]));
+        assert_eq!(own_pictures(&[Some(0)], 0x8000), Some(vec![sky]));
+        // all alike (both in, both out; every other track): nothing sent, drawn as before
+        assert_eq!(own_pictures(&[Some(0x8000), None, Some(0x8000)], 0x8000), None);
+        assert_eq!(own_pictures(&[Some(0), None, Some(0)], 0), None);
+        assert_eq!(own_pictures(&[], 0x8000), None);
+        // between two steps: the later one's, switched at once as the player's is
+        let q = read(&instance(-9100, 0));
+        assert_eq!((lerp_inst(&o, &q, 0.1, false, &SpinRates::default()).env, lerp_inst(&q, &o, 0.1, false, &SpinRates::default()).env), (0, 0x8000));
     }
 
     #[test]

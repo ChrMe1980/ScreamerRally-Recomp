@@ -137,7 +137,7 @@ loads exist, almost all inside the CRT, HMI and DLL-loader libraries.
 
 ## 4. Feasibility probe (run on this PC, Windows 11 23H2)
 
-A 32-bit test program (`scratchpad/feas`) checked the assumptions behind running the
+A 32-bit test program (not in the repository) checked the assumptions behind running the
 original machine code natively:
 
 | Check | Result |

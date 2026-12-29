@@ -82,14 +82,28 @@ road 6 2
 cam 120 88 +121,88 +122,90 -130,70
 ```
 
+The program comes with edits of six original tracks (all but the Stadium), `tracks\<name>.vis` next to
+it, the same kind of file whatever its name (`visedit::set_shipped`). A track's file in the data folder
+goes before them, also one without any edit, which the editor writes when all are taken back.
+
 `track id` = hash of the track's visibility lists and statics (`visedit::track_id`), so a file
 can never be applied to another track. `road A W` = the road extension: A sectors further
 along the road than the designers' lists, W half sectors each side of the road's line.
 `+r,c` = sector added, `-r,c` = sector removed.
 
+**Rally Japan** (`crate::japan`) changes when a new version of it is saved from the track editor,
+so its id is always `rally-japan`: the edits stay with it. A sector added is right on any
+version. A sector hidden is not, when something was built there since, or what hid it was taken
+away: the player would see a hole. So there each `-r,c` has a third part, `-r,c,1a2b3c4d`: a
+mark of the objects in that sector and of those of 3 m radius or more between it and the camera cell
+(their places and sizes, `visedit::mark`). At the start of a race an edit whose mark is another
+on the version raced, or that has none, is left out, with a line in the log; the file keeps it
+through later saves, and it holds again when that place is as it was. Changes elsewhere on the
+track, or of small things on the way, do not matter.
+
 ## Starting the tool
 
-`ScreamerRally.exe --vis-editor` (the package ships `Visibility Editor.cmd` that does this).
+`ScreamerRally.exe --vis-editor` (the developer's build: the players' package is without it).
 Same data folder and settings as the game. The game window opens as usual and the editor
 window opens next to it.
 

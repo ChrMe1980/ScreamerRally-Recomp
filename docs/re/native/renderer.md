@@ -75,7 +75,8 @@ functions.
 ### Animated textures (`Material::anim`, `TexAnim`)
 * The frame of a draw is `min(count − 1, (count · v) >> shift)` with `v` and `shift` from the
   source: `Phase`: the instance's `phase` when not negative, else `FrameData::clock`, shift
-  14; `Env`: `FrameData::env_phase`, shift 16. Computed in the vertex shader per vertex (so
+  14; `Env`: `FrameData::env_phase` (or the entry's own, `FrameData::dynamic_env`, below),
+  shift 16. Computed in the vertex shader per vertex (so
   per instance, also inside merged chunks), exactly: `anim_frame` avoids 64-bit products by
   returning `count − 1` whenever `v >> shift != 0` (then the product is at least
   `count << shift`), and otherwise multiplies below 2³² (`count` is capped at 65535).
@@ -115,6 +116,16 @@ functions.
   (`bb380` reads draw record +118h). In a mirror view the renderer therefore uses position
   `(x, −y, 128 − z)` and the same `−n`. This is inferred from the code descriptions, not
   verified against the game (see "Unknowns").
+* **Two pictures at once** (`FrameData::dynamic_env`, an `EnvMix` per dynamic instance; new
+  tracks with a tunnel only, empty on the others): the surfaces show the reflection map's
+  picture for the animation value `from`, and `to`'s with the share `n . p + d` (kept within
+  0..1) of the world point `p`. So the edge between the two is a plane that stands still in
+  the world, the tunnel's mouth, and crosses the glass as the car drives through. The vertex
+  shader gives both layers and the share at the vertex (`Xform::env`, in the model's space:
+  `prepare::env_share`), the pixel shader clamps and mixes. With an empty list both layers
+  are `env_phase`'s and the pixel shader's second sample is never taken. Verified:
+  `each_car_reflects_its_own_place` (two cars at different places, the edge across one, the
+  mirror view, an empty list gives `env_phase`'s picture).
 * Normals are read from a structured buffer by `SV_VertexID` only for reflection
   materials (no extra vertex data for anything else; the vertex stays 32 bytes). The scene's
   buffer holds the normals up to the last vertex a reflection material uses; meshes are now
@@ -388,9 +399,9 @@ CPU per frame, the flush 0.04–0.07 ms of CPU.
    does), `clock` = `[1473a0] & 3FFFh`; the renderer applies the contract's formula as
    written.
 3. **The env phase is per object in the game** (`[7bb98]` = instance +3Ch, `world.md`), but
-   one value per frame in the contract (`FrameData::env_phase`). If cars carry different
-   values, add `Instance::env_phase` (the renderer has room: the 4th row of a dynamic
-   instance's transform slot has a free component).
+   one value per frame in the contract (`FrameData::env_phase`). Cars do carry different
+   values in Arizona's gorge (`dynamics.md`, "Reflections"): `FrameData::dynamic_env` holds
+   them per instance, filled when they differ and on tracks with tunnels.
 4. **`FrameMesh` has no phase or scroll**: per-frame geometry animates with the clock and has
    no reflection scroll. If smoke or marks built per frame need their own phase, add
    `FrameMesh::phase` (or send them as dynamic instances).

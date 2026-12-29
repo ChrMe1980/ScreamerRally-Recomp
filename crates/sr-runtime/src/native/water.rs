@@ -20,6 +20,10 @@
 //! [`DEPTH`] below that water and reaches at most [`ABOVE`] above it; a standing object
 //! reaches below it otherwise. The lake's water pieces are not level (China's slope by up to
 //! 500 units under one card), so the cards' tops are near the water, not on it.
+//!
+//! A new track may hang a whole body under its water instead of a flat card (Rally Japan's
+//! golden pavilion, `RallyJapan/track/mirror.py`): known by the cards' own family name,
+//! `reflex`, with its faces in the order they have to be drawn. The original tracks have none.
 
 use sr_scene::{Instance, Layer, SceneData};
 
@@ -54,7 +58,8 @@ pub fn find(scene: &SceneData, names: &[&str]) -> (Vec<usize>, Vec<Card>) {
         if water.contains(&i) {
             continue;
         }
-        if let Some(c) = card(scene, &scene.statics[i], &water_tris) {
+        let body = super::objects::family_of(names[i]).0 == "reflex";
+        if let Some(c) = card(scene, &scene.statics[i], &water_tris, body) {
             cards.push(Card { static_index: i, ..c });
         }
     }
@@ -62,8 +67,8 @@ pub fn find(scene: &SceneData, names: &[&str]) -> (Vec<usize>, Vec<Card>) {
 }
 
 /// A flat static shown on the water: a card hanging under it or an object standing in it
-/// (`static_index` left 0).
-fn card(scene: &SceneData, inst: &Instance, water: &[[[f64; 3]; 3]]) -> Option<Card> {
+/// (`static_index` left 0); with `body` one that is not flat too, if it hangs under the water.
+fn card(scene: &SceneData, inst: &Instance, water: &[[[f64; 3]; 3]], body: bool) -> Option<Card> {
     let tris = super::objects::world_tris(scene, inst);
     if tris.is_empty() {
         return None;
@@ -77,20 +82,21 @@ fn card(scene: &SceneData, inst: &Instance, water: &[[[f64; 3]; 3]]) -> Option<C
     let ns: Vec<[f64; 3]> = tris.iter().filter_map(|t| normal(&t.1)).collect();
     let n0 = *ns.first()?;
     let cos = FLAT_DEGREES.to_radians().cos();
-    if !ns.iter().all(|n| (n[0] * n0[0] + n[1] * n0[1] + n[2] * n0[2]).abs() >= cos) {
+    let flat = ns.iter().all(|n| (n[0] * n0[0] + n[1] * n0[1] + n[2] * n0[2]).abs() >= cos);
+    if !flat && !body {
         return None;
     }
     let pts: Vec<[f64; 3]> = tris.iter().flat_map(|t| t.1).collect();
     let top = pts.iter().map(|p| p[1]).fold(f64::MIN, f64::max);
     let bottom = pts.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
-    // the water over the top edge (its corners and middle)
-    let edge: Vec<[f64; 3]> = pts.iter().filter(|p| p[1] >= top - 1.0).copied().collect();
+    // the water over the top edge (its corners and middle); over a body's corners, as its foot lies under the land
+    let edge: Vec<[f64; 3]> = pts.iter().filter(|p| !flat || p[1] >= top - 1.0).copied().collect();
     let mid = [0, 1, 2].map(|k| edge.iter().map(|p| p[k]).sum::<f64>() / edge.len() as f64);
     let h = edge.iter().chain(std::iter::once(&mid)).filter_map(|p| height_at(water, p[0], p[2])).fold(None, |a: Option<f64>, h| Some(a.map_or(h, |a| a.max(h))))?;
     if top <= h + ABOVE && bottom <= h - DEPTH {
         Some(Card { static_index: 0, water: h, standing: false })
     } else {
-        (bottom < h).then_some(Card { static_index: 0, water: h, standing: true })
+        (flat && bottom < h).then_some(Card { static_index: 0, water: h, standing: true })
     }
 }
 
@@ -143,8 +149,9 @@ mod tests {
 
     /// A water quad at height 200 over x, z in 0..1000; a card hanging under it, a card
     /// standing in it (reeds), an object under it that is not flat, a card named like a flag
-    /// (`lag` in the name, not the family: not water) and a card above the water: the hanging
-    /// cards are cards, the reeds stand in it, all at the water's height.
+    /// (`lag` in the name, not the family: not water), a card above the water and a body under
+    /// it, once named as a reflection and once not: the hanging cards and the named body are
+    /// cards, the reeds stand in it, all at the water's height.
     #[test]
     fn finds_the_cards_under_the_water() {
         let mut s = SceneData::default();
@@ -153,15 +160,16 @@ mod tests {
         let card = |top: f32| mesh(&[[[400.0, top, 500.0], [600.0, top, 500.0], [600.0, top - 3000.0, 500.0]], [[400.0, top, 500.0], [600.0, top - 3000.0, 500.0], [400.0, top - 3000.0, 500.0]]]);
         let reeds = mesh(&[[[400.0, 150.0, 500.0], [600.0, 150.0, 500.0], [600.0, 900.0, 500.0]], [[400.0, 150.0, 500.0], [600.0, 900.0, 500.0], [400.0, 900.0, 500.0]]]);
         let lump = mesh(&[[[400.0, 0.0, 500.0], [600.0, 0.0, 500.0], [500.0, 100.0, 600.0]], [[400.0, 0.0, 500.0], [500.0, 100.0, 600.0], [500.0, 50.0, 400.0]]]);
+        let body = mesh(&[[[400.0, 190.0, 500.0], [600.0, 190.0, 500.0], [500.0, -3000.0, 600.0]], [[400.0, 190.0, 500.0], [500.0, -3000.0, 600.0], [500.0, -2000.0, 400.0]]]);
         let above = mesh(&[[[400.0, 300.0, 500.0], [600.0, 300.0, 500.0], [600.0, 900.0, 500.0]], [[400.0, 300.0, 500.0], [600.0, 900.0, 500.0], [400.0, 900.0, 500.0]]]);
-        for m in [water, card(230.0), reeds, lump, card(150.0), above] {
+        for m in [water, card(230.0), reeds, lump, card(150.0), above, body.clone(), body] {
             s.statics.push(Instance { mesh: s.meshes.len() as u32, transform: Transform::at([0.0; 3]), phase: 0, scroll: [0.0; 2] });
             s.meshes.push(m);
         }
-        let names = ["a)201lag", "areflex", "a2giunco", "aboat", "a1flag", "a1sign"];
+        let names = ["a)201lag", "areflex", "a2giunco", "aboat", "a1flag", "a1sign", "a1941reflex", "aboat"];
         let (w, cards) = find(&s, &names);
         assert_eq!(w, vec![0]);
-        assert_eq!(cards.iter().map(|c| (c.static_index, c.standing)).collect::<Vec<_>>(), vec![(1, false), (2, true), (4, false)]);
+        assert_eq!(cards.iter().map(|c| (c.static_index, c.standing)).collect::<Vec<_>>(), vec![(1, false), (2, true), (4, false), (6, false)]);
         assert!(cards.iter().all(|c| (c.water - 200.0).abs() < 1e-6));
     }
 }

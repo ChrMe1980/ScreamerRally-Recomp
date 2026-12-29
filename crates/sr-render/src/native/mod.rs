@@ -31,9 +31,9 @@ mod renderer;
 /// The scene description (crate `sr-scene`, shared with the runtime).
 pub use sr_scene as scene;
 mod test_scene;
-mod timing;
+pub(crate) mod timing;
 
-pub use renderer::{DEPTH_SCALE, DrawStats, NativeRenderer, SceneStats, Target};
+pub use renderer::{DEPTH_SCALE, DrawStats, NativeRenderer, SceneStats, Target, create_depth};
 pub use scene::*;
 use timing::Accum;
 

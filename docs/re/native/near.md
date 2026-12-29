@@ -227,8 +227,7 @@ the camera.
 * **Sweeps** (every 3rd frame; original vs native; per frame: strong pixels = max channel
   difference > 64; an edge column = one of the window's outer 160 columns on either side,
   strongly different when more than 25 % of its 720 pixels are; bottom rows likewise for the
-  last 160 rows; tool: `edgecmp` in the agent's scratchpad, the per-frame tables in
-  `work/agents/near/sweep_*/cmp_*.tsv`):
+  last 160 rows; neither the tool nor its tables are in the repository):
 
   | run | frames | frames with > 5 % edge columns different | frames with > 5 % bottom rows different | strong pixels per frame, mean / p95 / max | mean abs. difference, mean / max |
   |---|---|---|---|---|---|

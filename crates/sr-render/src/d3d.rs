@@ -280,7 +280,8 @@ fn swap_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
 }
 
 /// Create the flip-model swap chain for `hwnd`; with `waitable`, also its frame-latency
-/// object (latency 1). DXGI must not handle Alt+Enter (it would switch to exclusive
+/// object (one frame waiting for the display, and the place of a second one, which is taken here:
+/// `crate::pacer` gives it out). DXGI must not handle Alt+Enter (it would switch to exclusive
 /// fullscreen and change the display mode) or react to window changes: the window and the
 /// renderer handle the modes themselves.
 unsafe fn create_swap_chain(
@@ -297,7 +298,7 @@ unsafe fn create_swap_chain(
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
+        BufferCount: if waitable { 3 } else { 2 },
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -310,9 +311,13 @@ unsafe fn create_swap_chain(
         let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         let latency_wait = if waitable {
             swap.cast::<IDXGISwapChain2>().ok().and_then(|s2| {
-                let _ = s2.SetMaximumFrameLatency(1);
+                let _ = s2.SetMaximumFrameLatency(2);
                 let h = s2.GetFrameLatencyWaitableObject();
-                (!h.is_invalid()).then_some(h)
+                if h.is_invalid() {
+                    return None;
+                }
+                windows::Win32::System::Threading::WaitForSingleObjectEx(h, 100, false);
+                Some(h)
             })
         } else {
             // blocking presents, at most one frame queued
@@ -405,6 +410,9 @@ pub struct D3dBackend {
     /// `wait_ready` already took the slot for the next present. (Every present takes one,
     /// or the object's count runs ahead and waiting stops meaning anything.)
     ready_taken: bool,
+    pacer: crate::pacer::Pacer,
+    /// `SR_FRAME_LOG`: the graphics card's time per shown frame (`sr_runtime::framelog`).
+    frame_timer: Option<crate::native::timing::GpuTimer>,
     back: Option<ID3D11RenderTargetView>,
     back_size: (u32, u32),
     scene: Option<Targets>,
@@ -430,6 +438,10 @@ pub struct D3dBackend {
     ps_blit: ID3D11PixelShader,
     /// 2D pictures at their own resolution (`draw_picture`, `sr_runtime::ui2d`).
     ps_picture: ID3D11PixelShader,
+    /// ... hung in the scene (`lfb_write`'s `hang`): marks the coverage target, and is hidden
+    /// by what is nearer.
+    ps_picture_cov: ID3D11PixelShader,
+    depth_test: ID3D11DepthStencilState,
     cb_picture: ID3D11Buffer,
     /// The game's pictures as textures (with a transparent border of one texel), by
     /// `Picture::key`, with the frame they were last drawn in.
@@ -524,9 +536,12 @@ impl D3dBackend {
             // SR_D3D_DEBUG=1 (diagnostics): the Direct3D debug layer, its messages in the log
             let debug = std::env::var_os("SR_D3D_DEBUG").is_some();
             let flags = D3D11_CREATE_DEVICE_FLAG(D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | if debug { D3D11_CREATE_DEVICE_DEBUG.0 } else { 0 });
+            // SR_WARP=1 (tests): Direct3D on the processor (WARP, part of Windows), the graphics card
+            // left alone
+            let kind = if std::env::var_os("SR_WARP").is_some() { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE };
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                kind,
                 Default::default(),
                 flags,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
@@ -564,6 +579,12 @@ impl D3dBackend {
             let psp_code = compile(s!("ps_picture"), s!("ps_5_0"))?;
             let mut ps_picture = None;
             device.CreatePixelShader(&psp_code, None, Some(&mut ps_picture)).map_err(err)?;
+            let pspc_code = compile(s!("ps_picture_cov"), s!("ps_5_0"))?;
+            let mut ps_picture_cov = None;
+            device.CreatePixelShader(&pspc_code, None, Some(&mut ps_picture_cov)).map_err(err)?;
+            let dt = D3D11_DEPTH_STENCIL_DESC { DepthEnable: true.into(), DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ZERO, DepthFunc: D3D11_COMPARISON_GREATER_EQUAL, ..Default::default() };
+            let mut depth_test = None;
+            device.CreateDepthStencilState(&dt, Some(&mut depth_test)).map_err(err)?;
             let mut vs = None;
             let mut ps = None;
             let mut vs_blit = None;
@@ -667,6 +688,8 @@ impl D3dBackend {
                 tearing,
                 latency_wait,
                 ready_taken: false,
+                pacer: Default::default(),
+                frame_timer: None,
                 back: None,
                 back_size: (0, 0),
                 scene: None,
@@ -684,6 +707,8 @@ impl D3dBackend {
                 vs_blit: vs_blit.unwrap(),
                 ps_blit: ps_blit.unwrap(),
                 ps_picture: ps_picture.unwrap(),
+                ps_picture_cov: ps_picture_cov.unwrap(),
+                depth_test: depth_test.unwrap(),
                 cb_picture,
                 pictures: FastMap::default(),
                 cb,
@@ -842,6 +867,7 @@ impl D3dBackend {
                 self.recreations += 1;
                 self.latency_wait = made.1;
                 self.ready_taken = false;
+                self.pacer.reset(self.refresh);
                 if waitable != self.latency_wait.is_some() {
                     self.want_exclusive.store(self.exclusive, Ordering::Relaxed);
                     self.back_size = (0, 0);
@@ -1029,15 +1055,7 @@ impl D3dBackend {
             let mut srv = None;
             self.device.CreateRenderTargetView(&color, None, Some(&mut rtv)).map_err(err)?;
             self.device.CreateShaderResourceView(&color, None, Some(&mut srv)).map_err(err)?;
-            let dd = D3D11_TEXTURE2D_DESC {
-                Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-                BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
-                ..td
-            };
-            let mut depth = None;
-            self.device.CreateTexture2D(&dd, None, Some(&mut depth)).map_err(err)?;
-            let mut dsv = None;
-            self.device.CreateDepthStencilView(&depth.unwrap(), None, Some(&mut dsv)).map_err(err)?;
+            let (_, dsv) = crate::native::create_depth(&self.device, w, h)?;
             let cov = if coverage {
                 let cd = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R8_UNORM, ..td };
                 let mut c = None;
@@ -1051,7 +1069,7 @@ impl D3dBackend {
             } else {
                 None
             };
-            let t = Targets { width: w, height: h, rtv: rtv.unwrap(), srv: srv.unwrap(), dsv: dsv.unwrap(), cov };
+            let t = Targets { width: w, height: h, rtv: rtv.unwrap(), srv: srv.unwrap(), dsv, cov };
             self.ctx.ClearRenderTargetView(&t.rtv, &[0.0, 0.0, 0.0, 1.0]);
             self.ctx.ClearDepthStencilView(&t.dsv, (D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0) as u32, 0.0, 0);
             self.scene = Some(t);
@@ -1334,6 +1352,20 @@ impl D3dBackend {
         }
     }
 
+    /// Draw on the finished picture with the overlay's painter (back buffer, its size).
+    fn paint_over(&mut self, draw: impl FnOnce(&crate::overlay::Painter, &IDXGISurface, (u32, u32))) {
+        if self.painter.is_none() {
+            self.painter = crate::overlay::Painter::new().map_err(|e| sr_runtime::warn!("overlay: {e}")).ok();
+        }
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.Flush();
+            if let (Some(p), Ok(surface)) = (&self.painter, self.swap.GetBuffer::<IDXGISurface>(0)) {
+                draw(p, &surface, self.back_size);
+            }
+        }
+    }
+
     /// `SR_SHOT="dir,every"`: save every n-th presented image (window contents with the
     /// overlay) as PNG (diagnostics).
     fn dump_presented(&self) {
@@ -1608,24 +1640,35 @@ impl D3dBackend {
             if dt >= 0.5 {
                 self.fps_count = (Some(now), 0, (self.fps_count.1 - 1) as f32 / dt);
             }
-            if self.painter.is_none() {
-                self.painter = crate::overlay::Painter::new().map_err(|e| sr_runtime::warn!("overlay: {e}")).ok();
-            }
-            unsafe {
-                self.ctx.OMSetRenderTargets(None, None);
-                self.ctx.Flush();
-                if let (Some(p), Ok(surface)) = (&self.painter, self.swap.GetBuffer::<IDXGISurface>(0)) {
-                    p.draw_fps(&surface, self.back_size, &format!("{:.0} fps", self.fps_count.2));
-                }
-            }
+            let label = format!("{:.0} fps", self.fps_count.2);
+            self.paint_over(|p, surface, size| p.draw_fps(surface, size, &label));
         } else {
             self.fps_count = (None, 0, 0.0);
         }
+        if sr_runtime::trackedit::enabled() {
+            let top: Vec<String> = sr_runtime::trackedit::area().map(|a| format!("AREA {a}")).into_iter().chain(sr_runtime::native::sun::label()).collect();
+            if !top.is_empty() {
+                self.paint_over(|p, surface, size| p.draw_top(surface, size, &top));
+            }
+        }
         self.dump_presented();
+        if sr_runtime::framelog::on() {
+            let n = sr_runtime::framelog::shown(sr_runtime::glide::FRAME.load(Ordering::Relaxed) as u64);
+            if let Some(t) = self.frame_timer.as_mut() {
+                t.end_as(&self.ctx, n);
+                for (n, ms) in t.poll_named(&self.ctx) {
+                    sr_runtime::framelog::gpu(n, ms);
+                }
+            }
+        }
         if let Some(h) = self.latency_wait {
             if !std::mem::take(&mut self.ready_taken) {
                 // VSync on: waits for the display like a blocking present would
                 let t = std::time::Instant::now();
+                if self.pacer.lent() {
+                    unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, 1000, false) };
+                    self.pacer.repaid();
+                }
                 unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, 1000, false) };
                 if t.elapsed().as_millis() >= 250 {
                     sr_runtime::debug!("display: waited {:.0} ms for the display to take a frame", t.elapsed().as_secs_f64() * 1000.0);
@@ -1643,6 +1686,13 @@ impl D3dBackend {
             };
             let tp = std::time::Instant::now();
             let hr = self.swap.Present(sync, flags);
+            self.pacer.presented(tp);
+            if sr_runtime::framelog::on() {
+                let mut s = DXGI_FRAME_STATISTICS::default();
+                if self.swap.GetFrameStatistics(&mut s).is_ok() {
+                    sr_runtime::framelog::display(s.PresentCount, s.PresentRefreshCount);
+                }
+            }
             if tp.elapsed().as_millis() >= 250 {
                 sr_runtime::debug!("display: Present took {:.0} ms ({hr:?}, exclusive {})", tp.elapsed().as_secs_f64() * 1000.0, self.exclusive);
             }
@@ -1720,6 +1770,12 @@ impl D3dBackend {
                         (now - start).as_secs_f64()
                     );
                     *g = Some((now, 0, now, 0.0));
+                    // the window may be on another display by now
+                    let r = refresh_period(self.hwnd);
+                    if !self.exclusive && r != self.pacer.refresh() {
+                        self.refresh = r;
+                        self.pacer.set_refresh(r);
+                    }
                 }
             }
             // unbind the scene texture before it becomes a render target again
@@ -1817,6 +1873,58 @@ impl D3dBackend {
         Some(srv)
     }
 
+    /// A sign over a car (`sr_runtime::signs`): its pictures and the rest of its pixels moved to
+    /// its place, in the scene (with the 3D layer at a render scale) and depth tested.
+    fn draw_hung(&mut self, image: Option<&ID3D11ShaderResourceView>, parts: &[LfbPart], sprites: &[Sprite2D], hang: sr_runtime::signs::Hang) {
+        let Some(s) = self.scene.as_ref() else { return };
+        let (tw, th, rtv, dsv, cov) = (s.width as f32, s.height as f32, s.rtv.clone(), s.dsv.clone(), s.cov.as_ref().map(|c| c.0.clone()));
+        self.pending_3d |= cov.is_some();
+        let (gw, gh) = (self.game.0 as f32, self.game.1 as f32);
+        let (sx, sy) = (tw / (gw + 2.0 * self.ext), th / gh);
+        let depth = (crate::native::DEPTH_SCALE / hang.depth.max(1.0)).clamp(0.0, 1.0);
+        // (texture, its size, its box, target pixels per texel, the part of it drawn)
+        let mut list = Vec::new();
+        for sp in sprites {
+            // with the texture's transparent border, as `draw_sprite`
+            let Some(srv) = self.picture_texture(&sp.pic) else { continue };
+            let [bx, by, bw, bh] = sp.dst;
+            let (pw, ph) = (sp.pic.w.max(1) as f32, sp.pic.h.max(1) as f32);
+            let (ex, ey) = (bw / pw, bh / ph);
+            list.push((srv, (pw + 2.0, ph + 2.0), [bx - ex, by - ey, bw + 2.0 * ex, bh + 2.0 * ey], (ex * sx, ey * sy), [bx - ex, by - ey, bx + bw + ex, by + bh + ey]));
+        }
+        if let Some(srv) = image {
+            for p in parts {
+                list.push((srv.clone(), (gw, gh), [0.0, 0.0, gw, gh], (sx, sy), [p.x0 as f32, p.y0 as f32, p.x1 as f32, p.y1 as f32]));
+            }
+        }
+        for (srv, size, at, scale, cut) in list {
+            let (x, y) = ((self.ext + hang.shift[0]) * sx, hang.shift[1] * sy);
+            let cut = RECT {
+                left: ((x + cut[0] * sx).floor().max(0.0)) as i32,
+                top: ((y + cut[1] * sy).floor().max(0.0)) as i32,
+                right: ((x + cut[2] * sx).ceil().min(tw)) as i32,
+                bottom: ((y + cut[3] * sy).ceil().min(th)) as i32,
+            };
+            if cut.right <= cut.left || cut.bottom <= cut.top {
+                continue;
+            }
+            unsafe {
+                self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone()), cov.clone()]), &dsv);
+                self.ctx.RSSetScissorRects(Some(&[cut]));
+                self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    TopLeftX: x + at[0] * sx,
+                    TopLeftY: y + at[1] * sy,
+                    Width: at[2] * sx,
+                    Height: at[3] * sy,
+                    MinDepth: depth,
+                    MaxDepth: depth,
+                }]));
+            }
+            self.draw_picture(&srv, size, scale, true, true);
+        }
+        self.bind_scene();
+    }
+
     /// One of the game's pictures (`Sprite2D`) into `rtv` (a target of `size` pixels showing
     /// the widened view): its box mapped as the frame buffer image maps the screen, with its
     /// element's anchor, cut to its clip rectangle.
@@ -1853,7 +1961,7 @@ impl D3dBackend {
                 MaxDepth: 1.0,
             }]));
         }
-        self.draw_picture(&srv, (pw + 2.0, ph + 2.0), (bw * kx / pw, bh * sy / ph), !original);
+        self.draw_picture(&srv, (pw + 2.0, ph + 2.0), (bw * kx / pw, bh * sy / ph), !original, false);
     }
 
     /// A picture's texture (made once, with a transparent border of one texel).
@@ -1897,8 +2005,8 @@ impl D3dBackend {
 
     /// A premultiplied picture of `size` texels over the viewport (`ps_picture`), `scale`
     /// target pixels per texel, blended over the target: `sharp` (texel blocks of one size,
-    /// their edges smoothed) or nearest.
-    fn draw_picture(&mut self, srv: &ID3D11ShaderResourceView, size: (f32, f32), scale: (f32, f32), sharp: bool) {
+    /// their edges smoothed) or nearest; `hung`: in the scene, where nothing nearer is.
+    fn draw_picture(&mut self, srv: &ID3D11ShaderResourceView, size: (f32, f32), scale: (f32, f32), sharp: bool, hung: bool) {
         self.bound = None;
         let cb = [size.0, size.1, scale.0, scale.1, sharp as u32 as f32, 0.0, 0.0, 0.0];
         self.upload_cb(&self.cb_picture, &cb);
@@ -1912,12 +2020,12 @@ impl D3dBackend {
             self.ctx.IASetInputLayout(None);
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.VSSetShader(&self.vs_blit, None);
-            self.ctx.PSSetShader(&self.ps_picture, None);
+            self.ctx.PSSetShader(if hung { &self.ps_picture_cov } else { &self.ps_picture }, None);
             self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb_picture.clone())]));
             self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             self.ctx.PSSetSamplers(0, Some(&[Some(samp)]));
             self.ctx.OMSetBlendState(&self.blend_premul, None, 0xffff_ffff);
-            self.ctx.OMSetDepthStencilState(None, 0);
+            self.ctx.OMSetDepthStencilState(hung.then_some(&self.depth_test), 0);
             self.ctx.RSSetState(&self.raster);
             self.ctx.Draw(3, 0);
         }
@@ -1964,6 +2072,14 @@ impl D3dBackend {
     /// Set up a frame for the native renderer (transforms, instances, per-frame geometry):
     /// once per frame, before its views.
     pub fn native_begin_frame(&mut self, frame: &crate::native::FrameData) -> Result<(), String> {
+        if sr_runtime::framelog::on() {
+            if self.frame_timer.is_none() {
+                self.frame_timer = crate::native::timing::GpuTimer::new(&self.device).ok();
+            }
+            if let Some(t) = self.frame_timer.as_mut() {
+                t.begin(&self.ctx);
+            }
+        }
         let Some(n) = self.native.as_mut() else { return Ok(()) };
         let r = n.begin_frame(frame);
         self.bound = None;
@@ -2407,7 +2523,7 @@ impl Backend for D3dBackend {
         }
     }
 
-    fn lfb_write(&mut self, rect: (u32, u32, u32, u32), pixels: &[u16], mask: &[bool], parts: &[LfbPart], slot: Option<(u32, u64)>, sprites: &[Sprite2D]) {
+    fn lfb_write(&mut self, rect: (u32, u32, u32, u32), pixels: &[u16], mask: &[bool], parts: &[LfbPart], slot: Option<(u32, u64)>, sprites: &[Sprite2D], hang: Option<sr_runtime::signs::Hang>) {
         if self.scene.is_none() {
             return;
         }
@@ -2418,6 +2534,10 @@ impl Backend for D3dBackend {
         let (w, h) = self.game;
         // the frame buffer image (none when every pixel written was a picture's)
         let srv = if pixels.is_empty() { None } else { self.lfb_image(rect, pixels, mask, slot) };
+        if let Some(hang) = hang {
+            self.draw_hung(srv.as_ref(), parts, sprites, hang);
+            return;
+        }
         // SR_UI_SCALING=original (diagnostics): the image scaled as before, nearest
         let original = sr_runtime::ui2d::original();
         // the scene; at a render scale the 3D drawn so far goes into the full-resolution
@@ -2465,7 +2585,7 @@ impl Backend for D3dBackend {
                     self.draw_fullscreen(srv, 1.0, false);
                 } else {
                     // the clean scaling: the image's pixels (text, fills) as blocks of one size
-                    self.draw_picture(srv, (w as f32, h as f32), (kx, sy), true);
+                    self.draw_picture(srv, (w as f32, h as f32), (kx, sy), true, false);
                 }
             }
         }
@@ -2544,14 +2664,41 @@ impl Backend for D3dBackend {
             // nothing to wait for: present takes the slot (at once)
             return true;
         }
-        let ms = timeout.as_millis().min(1000) as u32;
         let t = std::time::Instant::now();
-        let ok = unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, ms, false) == windows::Win32::Foundation::WAIT_OBJECT_0 };
+        let wait = |pacer: &mut crate::pacer::Pacer| {
+            let w = std::time::Instant::now();
+            let ms = timeout.saturating_sub(w - t).as_millis().min(1000) as u32;
+            let ok = unsafe { windows::Win32::System::Threading::WaitForSingleObjectEx(h, ms, false) == windows::Win32::Foundation::WAIT_OBJECT_0 };
+            // (it had to wait: this is the moment the display took a frame)
+            if ok && w.elapsed().as_micros() > 200 {
+                pacer.blank(std::time::Instant::now());
+            }
+            ok
+        };
+        // the place lent before the game's step first
+        if self.pacer.lent() {
+            if !wait(&mut self.pacer) {
+                return false;
+            }
+            self.pacer.repaid();
+        }
+        let ms = timeout.as_millis().min(1000) as u32;
+        let ok = wait(&mut self.pacer);
         if std::env::var_os("SR_PRESENT_LOG").is_some() && self.frames > 1500 && self.frames < 1520 {
             sr_runtime::info!("wait_ready({ms} ms): {ok} after {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
         self.ready_taken = ok;
         ok
+    }
+
+    fn lend(&mut self) -> bool {
+        let can = self.latency_wait.is_some() && self.settings.vsync && !self.ready_taken && self.pacer.lend();
+        self.ready_taken |= can;
+        can
+    }
+
+    fn next_shown(&self, ready: std::time::Instant) -> Option<(std::time::Instant, std::time::Duration)> {
+        (self.latency_wait.is_some() && self.settings.vsync).then(|| self.pacer.next(ready).map(|t| (t, self.pacer.refresh())))?
     }
 
     fn hold(&mut self) -> bool {

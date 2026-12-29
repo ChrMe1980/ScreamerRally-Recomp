@@ -502,6 +502,10 @@ pub(crate) struct Cell {
     pub(crate) count: [u32; 5],
 }
 
+/// As far as the model table is read when no end mark (-1) stops it: the original tracks have some hundreds of
+/// models, a new one some thousands, and the cars' come after them.
+pub(crate) const MAX_MODELS: u32 = 16384;
+
 pub(crate) fn read_world(m: &Machine, r: &mut Reader) -> Result<(World, Vec<Cell>, Vec<Object>), String> {
     read_world_with(m, r, true)
 }
@@ -518,7 +522,7 @@ pub(crate) fn read_world_with(m: &Machine, r: &mut Reader, cells: bool) -> Resul
     // models
     let table = unsafe { mem::rd32(link(MODELS)) };
     let mut models = Vec::new();
-    for i in 0..4096u32 {
+    for i in 0..MAX_MODELS {
         let Some(p) = r.u32(table.wrapping_add(4 * i)) else { return Err(format!("model table {table:#x} unreadable")) };
         if p == u32::MAX {
             break;

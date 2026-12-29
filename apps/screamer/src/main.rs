@@ -66,12 +66,14 @@ struct Args {
     aspect: Option<sr_render::Aspect>,
     /// `--vis-editor`: the visibility editor (`docs/05-visibility-editor.md`).
     vis_editor: bool,
+    /// `--track-editor`: the track editor's live link with Maya (`docs/06-track-editor.md`).
+    track_editor: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let mut a = Args { disc: None, data: exe_dir.join("data"), exe: "START0\\STRT3FX.EXE".into(), level: Level::Info, seconds: None, dump: None, filter: None, keys: None, pad: None, input: None, fullscreen: false, aspect: None, vis_editor: false };
+    let mut a = Args { disc: None, data: exe_dir.join("data"), exe: "START0\\STRT3FX.EXE".into(), level: Level::Info, seconds: None, dump: None, filter: None, keys: None, pad: None, input: None, fullscreen: false, aspect: None, vis_editor: false, track_editor: false };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} needs a value"));
         match k.as_str() {
@@ -96,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
             "--pad" => a.pad = Some(val()?),
             "--fullscreen" => a.fullscreen = true,
             "--vis-editor" => a.vis_editor = true,
+            "--track-editor" => a.track_editor = true,
             "--aspect" => {
                 let v = val()?;
                 a.aspect = Some(sr_render::Aspect::parse(&v).ok_or_else(|| format!("unknown aspect {v} (auto, 16:9, 21:9, 32:9 or 4:3)"))?)
@@ -226,6 +229,11 @@ fn main() -> ExitCode {
     };
     let logs = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("logs"))).unwrap_or_else(|| "logs".into());
     log::init(&logs.join("runtime.log"), args.level);
+    // (there is no console: an error of our own would end the program without a word)
+    std::panic::set_hook(Box::new(|p| {
+        log::write(Level::Error, format_args!("{p}"));
+        log::flush();
+    }));
     let settings_path = args.data.join("settings.ini");
     let (mut settings, warnings) = Settings::load(&settings_path);
     for w in warnings {
@@ -245,14 +253,15 @@ fn main() -> ExitCode {
     log::write(Level::Info, format_args!("game: {} ({})", found.description, disc.display()));
     // a settings file from an older version lacks the newer options: write it again (with
     // the values just read) so that they appear in it
-    let existing = std::fs::read_to_string(&settings_path).unwrap_or_default();
+    let existing = std::fs::read(&settings_path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let migrated = settings.migrate();
     let missing = settings.to_ini().lines().filter(|l| !l.starts_with(';') && l.contains(" = ")).any(|l| {
         let key = l.split(" = ").next().unwrap_or("").trim();
         !existing.lines().any(|e| e.split('=').next().is_some_and(|k| k.trim() == key) && e.contains('='))
     });
-    if settings.to_ini() != read || missing || migrated {
-        if let Err(e) = std::fs::write(&settings_path, settings.to_ini()) {
+    // (one that could not be read is not replaced by the defaults)
+    if !settings::unread(&settings_path) && (settings.to_ini() != read || missing || migrated) {
+        if let Err(e) = settings.save(&settings_path) {
             log::write(Level::Warn, format_args!("cannot save {}: {e}", settings_path.display()));
         }
     }
@@ -299,8 +308,10 @@ fn main() -> ExitCode {
     let crt = sr_crt::CrtLive::new(settings.crt_live(), crt_pack);
     crt_menu::set_data(&args.data);
     // the visibility editor (`docs/05-visibility-editor.md`): the game runs as its game window;
-    // edits are saved in (and, in normal play too, read from) <data>\visibility
+    // edits are saved in (and, in normal play too, read from) <data>\visibility; tracks without
+    // any there have the program's own, tracks\*.vis
     sr_runtime::visedit::set_dir(args.data.clone());
+    sr_runtime::visedit::set_shipped(exe_dir.join("tracks"));
     #[cfg(feature = "vis-editor")]
     if args.vis_editor {
         sr_runtime::visedit::set_tool_mode(true);
@@ -311,9 +322,22 @@ fn main() -> ExitCode {
             log::write(Level::Error, format_args!("visibility editor: cannot start the window: {e}"));
         }
     }
+    // the track editor (`docs/06-track-editor.md`): the game runs as the tool's game window and
+    // listens for Maya; the track it receives is served from memory and raced at once
+    #[cfg(feature = "vis-editor")]
+    if args.track_editor {
+        sr_runtime::visedit::set_tool_mode(true);
+        sr_runtime::trackedit::set_enabled(true);
+        sr_runtime::trackedit::set_dir(args.data.clone());
+        log::write(Level::Info, format_args!("track editor: tool mode, live link with Maya"));
+    }
     #[cfg(not(feature = "vis-editor"))]
     if args.vis_editor {
         log::write(Level::Warn, format_args!("--vis-editor: this build has no visibility editor (feature vis-editor)"));
+    }
+    #[cfg(not(feature = "vis-editor"))]
+    if args.track_editor {
+        log::write(Level::Warn, format_args!("--track-editor: this build has no track editor (feature vis-editor)"));
     }
     // the settings overlay (F12 / controller Back) and what its changes reach
     let overlay: sr_render::overlay::SharedMenu = Arc::new(Mutex::new(menu::build(&settings, &crt)));
@@ -382,6 +406,10 @@ fn main() -> ExitCode {
             if taken {
                 return;
             }
+            // the track editor's light (`sr_runtime::native::sun::key`)
+            if sr_runtime::native::sun::key(sc, extended) {
+                return;
+            }
             // Next race camera: the controller's camera input, or C on the keyboard (which
             // still reaches the game: it types names). The game's own view keys F1-F4 are
             // sent in turn.
@@ -434,7 +462,10 @@ fn main() -> ExitCode {
     let input = sr_input::start(
         sr_input::InputConfig { pad: pad.clone(), keyboard: controller.then_some(keys), menu_keys: settings.menu_buttons, script, rumble: controller },
         Box::new(|j, connected| sr_runtime::joystick::GAMEPORT.set(j.axes, j.buttons, connected)),
-        Box::new(key_event.clone()),
+        Box::new({
+            let key_event = key_event.clone();
+            move |sc| sr_runtime::native::sun::from_controller(|| key_event(sc))
+        }),
         Box::new(|msg| log::write(Level::Info, format_args!("input: {msg}"))),
     );
     let _ = keyboard_cell.set(input.keyboard.clone());
@@ -446,6 +477,7 @@ fn main() -> ExitCode {
     sr_runtime::widescreen::MENUS_WIDE.store(settings.wide_menus, std::sync::atomic::Ordering::Relaxed);
     sr_runtime::pacing::set_rate(settings.simulation_rate);
     sr_runtime::visibility::set_mode(std::env::var("SR_VISIBILITY").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.visibility));
+    sr_runtime::japan::song::set_start(settings.song_start);
     sr_runtime::conditions::set(std::env::var("SR_CONDITION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.conditions));
     sr_runtime::lod::set_forced(std::env::var("SR_DETAIL").map(|v| v != "0").unwrap_or(settings.max_detail));
     sr_runtime::subpixel::set_enabled(std::env::var("SR_PRECISE").map(|v| v != "0").unwrap_or(settings.precise_geometry));
@@ -492,11 +524,16 @@ fn main() -> ExitCode {
     if let Some(ctx) = menu_ctx.get() {
         display::refresh_items(ctx, &mut overlay.lock().unwrap(), true);
     }
-    let backend = match sr_render::D3dBackend::new(&window, render) {
-        Ok(b) => b,
-        Err(e) => {
-            log::write(Level::Error, format_args!("cannot initialise Direct3D 11: {e}"));
-            return ExitCode::FAILURE;
+    // SR_NO_PICTURE=1: nothing is drawn (diagnostics; see sr_runtime::racelog)
+    let backend: Box<dyn sr_runtime::glide::Backend> = if sr_runtime::racelog::no_picture() {
+        Box::new(sr_runtime::glide::NullBackend)
+    } else {
+        match sr_render::D3dBackend::new(&window, render) {
+            Ok(b) => Box::new(b),
+            Err(e) => {
+                log::write(Level::Error, format_args!("cannot initialise Direct3D 11: {e}"));
+                return ExitCode::FAILURE;
+            }
         }
     };
     // the visibility editor: the player moves between the game's window (driving with the
@@ -549,12 +586,17 @@ fn main() -> ExitCode {
         exe: args.exe,
         env: Vec::new(),
         run_for: args.seconds.map(std::time::Duration::from_secs_f64),
-        backend: Some(Box::new(backend)),
+        backend: Some(backend),
         audio: Some(audio),
         options: sr_runtime::GameOptions {
             // always the longest: the Claude Renderer and the extended lists draw what is in view
             draw_distance: sr_runtime::widescreen::MAX_DRAW_DISTANCE,
             unlock_all: settings.unlock_all,
+            stratos: settings.stratos,
+            impreza: settings.impreza,
+            // the track editor races on its place, whatever the setting says
+            rally_japan: (settings.rally_japan || sr_runtime::trackedit::enabled()).then(|| exe_dir.join("tracks").join("rally_japan.srts")),
+            drivers: settings.new_drivers.then(|| exe_dir.join("tracks")),
             // SR_INTERP=0 / 1 overrides the setting (diagnostics)
             interpolate: std::env::var("SR_INTERP").map(|v| v != "0").unwrap_or(settings.interpolate),
             fps_cap: settings.fps_cap,

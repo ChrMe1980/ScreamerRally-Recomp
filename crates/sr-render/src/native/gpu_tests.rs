@@ -5,7 +5,7 @@
 //! (`voodoo.hlsl`) for the shared depth buffer.
 
 use super::prepare::{self, GpuVertex};
-use super::renderer::{DEPTH_SCALE, NativeRenderer, SHADER, Target, as_bytes, compile_source, immutable_buffer};
+use super::renderer::{DEPTH_SCALE, NativeRenderer, create_depth, SHADER, Target, as_bytes, compile_source, immutable_buffer};
 use super::scene::*;
 use crate::Filter;
 use windows::Win32::Foundation::HMODULE;
@@ -63,13 +63,8 @@ impl Harness {
             let color = color.unwrap();
             let mut rtv = None;
             device.CreateRenderTargetView(&color, None, Some(&mut rtv)).unwrap();
-            let dd = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT, BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32, ..td };
-            let mut depth = None;
-            device.CreateTexture2D(&dd, None, Some(&mut depth)).unwrap();
-            let depth = depth.unwrap();
-            let mut dsv = None;
-            device.CreateDepthStencilView(&depth, None, Some(&mut dsv)).unwrap();
-            Harness { device, ctx, w, h, color, rtv: rtv.unwrap(), depth, dsv: dsv.unwrap() }
+            let (depth, dsv) = create_depth(&device, w, h).unwrap();
+            Harness { device, ctx, w, h, color, rtv: rtv.unwrap(), depth, dsv }
         }
     }
 
@@ -796,6 +791,27 @@ fn sky_and_ground_fill_the_view() {
     assert_eq!(at(&c, 20, 5), [0, 0, 0, 0], "outside the mirror viewport: untouched");
 }
 
+/// A new track's sky: a picture of the whole turn, 1024 x 256, still 0..256 in s and t.
+#[test]
+fn a_wide_sky_is_drawn_whole() {
+    let h = Harness::new(160, 120);
+    let pixels = (0..1024u32 * 256).flat_map(|i| [(i % 1024 / 4) as u8, (i / 1024) as u8, 0, 255]).collect();
+    let sky_tex = TextureData { width: 1024, height: 256, format: TexFormat::Rgba8, pixels, mipmaps: Mipmaps::None };
+    let scene = SceneData { textures: vec![sky_tex], ..Default::default() };
+    let sky = Sky { texture: 0, s: [200.0, 280.0], t: [100.0, 220.0], horizon: 240.0, ground: Some(0x204060) };
+    h.clear([0.0; 4]);
+    h.native(&scene, &FrameData { views: vec![View { sky: Some(sky), ..view() }], ..Default::default() }, 0.0);
+    let c = h.colors();
+    let near = |x: u32, y: u32, want: [i32; 2]| {
+        let p = h.color_at(&c, x, y);
+        assert!((p[0] as i32 - want[0]).abs() <= 1 && (p[1] as i32 - want[1]).abs() <= 2, "{x},{y}: {p:?}, not {want:?}");
+    };
+    near(0, 0, [200, 100]);
+    near(80, 30, [240, 161]);
+    // past the right edge of the picture: its left one again
+    near(140, 59, [14, 219]);
+}
+
 #[test]
 fn decal_multiply_and_mode_3_blend() {
     let h = Harness::new(64, 48);
@@ -963,6 +979,78 @@ fn smoke_stands_on_the_ground() {
     }
 }
 
+/// A puff (a card with a place in the game's order) 300 units behind something: a wall hides it, also its
+/// lower part, which shows over the ground, in front of the wall's foot; a post four pixels wide and a
+/// rail do too; a slope of 30 degrees and a kerb do not.
+#[test]
+fn walls_hide_the_puffs_and_the_ground_does_not() {
+    let h = Harness::new(320, 240);
+    let mut v = view();
+    v.camera.rot = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0];
+    let ground = native_mesh(&world_box([-30000.0, 30000.0], [-600.0, -500.0], [600.0, 40000.0]), 0);
+    let card = square(1, 0.0, 0.0, 0.0, 600.0, [0, 255, 0, 255]);
+    let decal = Material { layer: Layer::Decal { pull: 500.0, stand: Some(20.0) }, ..Material::blended(None, Blend::ALPHA) };
+    // rises 300 over 520 up to the card: 300 nearer than it where it is looked at
+    let slope = {
+        let v = |x: f32, y: f32, z: f32| Vertex { pos: [x, y, z], uv: [0.0; 2], color: [0, 0, 255, 255], normal: [0.0; 3] };
+        Mesh { vertices: vec![v(-2000.0, -500.0, 3480.0), v(2000.0, -500.0, 3480.0), v(2000.0, -200.0, 4000.0), v(-2000.0, -200.0, 4000.0)], indices: vec![0, 1, 2, 0, 2, 3], ranges: vec![MeshRange { material: 0, indices: 0..6 }] }
+    };
+    let thing = |x: [f32; 2], y: [f32; 2]| native_mesh(&world_box(x, y, [3650.0, 3700.0]), 0);
+    let row = |y: f32| ((240.0 - 320.0 * y / 4000.0) * 0.5) as u32;
+    // (what stands there, a world height of the card's plane in the middle, seen)
+    let cases = [
+        (None, -300.0, true),
+        (None, -750.0, true),
+        (Some(thing([-2000.0, 2000.0], [-500.0, 0.0])), -300.0, false),
+        (Some(thing([-2000.0, 2000.0], [-500.0, 0.0])), -750.0, false),
+        (Some(thing([-25.0, 25.0], [-500.0, 0.0])), -300.0, false),
+        (Some(thing([-2000.0, 2000.0], [-330.0, -260.0])), -300.0, false),
+        (Some(slope), -400.0, true),
+        (Some(thing([-2000.0, 2000.0], [-500.0, -455.0])), -520.0, true),
+    ];
+    for (i, (there, y, seen)) in cases.into_iter().enumerate() {
+        let mut meshes = vec![ground.clone(), card.clone()];
+        let mut statics = vec![Instance::new(0, Transform::IDENTITY)];
+        if let Some(m) = there {
+            meshes.push(m);
+            statics.push(Instance::new(2, Transform::IDENTITY));
+        }
+        let scene = SceneData { materials: vec![Material { cull: Cull::None, ..Material::flat() }, decal.clone()], meshes, statics, ..Default::default() };
+        h.clear([0.0; 4]);
+        let frame = FrameData { views: vec![v.clone()], dynamics: vec![Instance::new(1, Transform::at([0.0, -480.0, 4000.0]))], dynamic_order: vec![1], ..Default::default() };
+        h.native(&scene, &frame, 0.0);
+        let c = h.color_at(&h.colors(), 160, row(y));
+        assert_eq!(c[1] > 200, seen, "case {i}: {c:?}");
+    }
+}
+
+/// `Material::upright`: a card, red on its left and green on its right as seen from its front,
+/// shows the same picture to an eye in front of it, beside it and behind it (world y up).
+#[test]
+fn an_upright_card_turns_to_the_eye() {
+    let h = Harness::new(320, 240);
+    let v = |x: f32, y: f32, color: [u8; 4]| Vertex { pos: [x, y, 0.0], uv: [0.0; 2], color, normal: [x, x, 0.0] };
+    let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+    let half = |a: f32, b: f32, c: [u8; 4], at: u32| (vec![v(a, -300.0, c), v(a, 300.0, c), v(b, 300.0, c), v(b, -300.0, c)], [0, 1, 2, 0, 2, 3].map(|i| i + at));
+    let (l, r) = (half(-300.0, 0.0, red, 0), half(0.0, 300.0, green, 4));
+    let card = Mesh { vertices: [l.0, r.0].concat(), indices: [l.1, r.1].concat(), ranges: vec![MeshRange { material: 0, indices: 0..12 }] };
+    let scene = SceneData { materials: vec![Material { upright: true, ..Material::flat() }], meshes: vec![card], statics: vec![Instance::new(0, Transform::at([500.0, 0.0, 700.0]))], ..Default::default() };
+    for deg in [0.0f64, 60.0, 90.0, 180.0, 270.0] {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let mut v = view();
+        // 3000 units from the card, looking at it; right = the way ahead turned a quarter
+        v.camera.pos = [500.0 - 3000.0 * sn, 0.0, 700.0 - 3000.0 * cs];
+        v.camera.rot = [cs, 0.0, -sn, 0.0, -1.0, 0.0, sn, 0.0, cs].map(|c| c as f32);
+        h.clear([0.0; 4]);
+        h.native(&scene, &FrameData { views: vec![v], ..Default::default() }, 0.0);
+        let px = h.colors();
+        let at = |x: u32| h.color_at(&px, x, 120);
+        assert_eq!([at(150), at(170)].map(|c| [c[0], c[1]]), [[255, 0], [0, 255]], "from {deg} degrees");
+        // as wide as from the front: 600 at 3000 units is 32 of the picture's pixels
+        assert_eq!([at(142), at(178)].map(|c| [c[0], c[1]]), [[0, 0]; 2], "from {deg} degrees");
+    }
+}
+
 #[test]
 fn smoke_dissolves_between_steps() {
     // FrameData::dynamic_dissolve: (1 - t) of the earlier step's frame with t of the later
@@ -993,6 +1081,59 @@ fn smoke_dissolves_between_steps() {
         let p = h.color_at(&c, ((320.0 + 0.32 * x) * 0.2) as u32, 48);
         let want = cases[k].1;
         assert!((0..3).all(|i| (p[i] as i32 - want[i]).abs() <= 2), "case {k}: {p:?}, want {want:?}");
+    }
+}
+
+/// The cars' glass on a track with tunnels (`FrameData::dynamic_env`): a material with two
+/// reflection pictures (red: the open air, green: the tunnel) and one without animation.
+fn glass_scene() -> SceneData {
+    let anim = Some(TexAnim { first: 0, count: 2, source: AnimSource::Env });
+    let m = Material { wrap: [Wrap::Repeat; 2], texgen: TexGen::Reflection { scale: [1.0, 1.0], offset: [0.0, 0.0] }, anim, ..Material::opaque(0) };
+    let mut q = square(0, 0.0, 0.0, 0.0, 300.0, [255; 4]);
+    q.vertices.iter_mut().for_each(|v| v.normal = [0.0, 0.0, -1.0]);
+    SceneData { textures: vec![solid(4, 4, [255, 0, 0, 255]), solid(4, 4, [0, 255, 0, 255])], texture_frames: vec![0, 1], materials: vec![m], meshes: vec![q], ..Default::default() }
+}
+
+#[test]
+fn each_car_reflects_its_own_place() {
+    // three cars at once: outside, at the mouth (its plane through the car's middle, 200
+    // units of soft edge), inside; the player's picture (env_phase) rules none of them
+    let h = Harness::new(256, 192);
+    let scene = glass_scene();
+    let xs = [-600.0f64, 0.0, 600.0];
+    let mouth = EnvMix { from: 0, to: 0x8000, n: [1.0 / 200.0, 0.0, 0.0], d: 0.5 };
+    let dynamics: Vec<Instance> = xs.iter().map(|&x| Instance::new(0, Transform::at([x, 0.0, 1000.0]))).collect();
+    let frame = |env: Vec<EnvMix>, env_phase: u32| FrameData { views: vec![view()], dynamics: dynamics.clone(), dynamic_env: env, env_phase, ..Default::default() };
+    let draw = |f: &FrameData| {
+        h.clear([0.0, 0.0, 0.0, 1.0]);
+        h.native(&scene, f, 0.0);
+        h.colors()
+    };
+    let at = |c: &_, x: f64| {
+        let p = h.color_at(c, ((320.0 + 0.32 * x) * 0.4) as u32, 96);
+        [p[0], p[1], p[2]]
+    };
+    for player in [0, 0x8000] {
+        let c = draw(&frame(vec![EnvMix::only(0), mouth, EnvMix::only(0x8000)], player));
+        for dx in [-140.0, 0.0, 140.0] {
+            assert_eq!(at(&c, xs[0] + dx), [255, 0, 0], "outside");
+            assert_eq!(at(&c, xs[2] + dx), [0, 255, 0], "inside");
+        }
+        // the one at the mouth: its outer side the open air, its inner side the tunnel,
+        // between them both, by the world's plane
+        assert_eq!(at(&c, -140.0), [255, 0, 0]);
+        assert_eq!(at(&c, 140.0), [0, 255, 0]);
+        for dx in [-60.0, -20.0, 20.0, 60.0] {
+            let p = at(&c, dx);
+            let want = 255.0 * (dx / 200.0 + 0.5);
+            assert!((p[1] as f64 - want).abs() < 6.0 && (p[0] as f64 + p[1] as f64 - 255.0).abs() < 3.0, "{dx}: {p:?}, want {want}");
+        }
+    }
+    // without it (the original tracks): the player's picture for all, as before
+    for (phase, want) in [(0, [255, 0, 0]), (0x8000, [0, 255, 0])] {
+        let c = draw(&frame(Vec::new(), phase));
+        assert!(xs.iter().all(|&x| [-140.0, 0.0, 140.0].iter().all(|dx| at(&c, x + dx) == want)));
+        assert_eq!(c, draw(&frame(vec![EnvMix::only(phase); 3], phase ^ 0x8000)), "the same picture either way");
     }
 }
 

@@ -1,9 +1,9 @@
-# Screamer Rally for Windows 10 / 11 — player guide
+# Screamer Rally for Windows 10 / 11, 30th Anniversary Edition — player guide
 
 This program runs the original 1997 Screamer Rally (MS-DOS, 3dfx version) natively on
 modern Windows: the game's own code, physics, AI, tracks, cars and music, with a new
-renderer, controller support, widescreen and high frame rates. It contains **no game
-data**: you need your own copy of the original game.
+renderer, controller support, widescreen and high frame rates, two new cars and a new
+track. It contains **no game data**: you need your own copy of the original game.
 
 ## What you need
 
@@ -14,8 +14,9 @@ data**: you need your own copy of the original game.
     `.cue` sheet with its `.bin` file(s), or an `.iso` of the data track. The `.mds` and
     `.cue` images also hold the game's **music** (the CD's audio tracks); an `.iso` has
     none; or
-  * **the DOS game installed on disk**: its folder with `STRT3FX.EXE`, `DATA` and `GFX`
-    (also the common version that runs without the CD). It has no CD music.
+  * **the DOS game installed on disk**, in the version that runs without the CD: its folder
+    with `STRT3FX.EXE`, `DATA`, `GFX` and `TABS`. It has no CD music. (A game installed from
+    the CD asks for the CD: choose the CD's image instead.)
 
 ## Starting
 
@@ -29,6 +30,9 @@ data**: you need your own copy of the original game.
 The choice is remembered in `data\settings.ini` (`[game] path`); if the game is moved, the
 window asks again. Your game files are only read, never changed: the game's saves
 (`CONFIG\CHOICE.DAT`, controls, replays) and settings are kept in `data`.
+
+**From an earlier version:** unzip this one into a folder of its own and copy the `data` folder of
+the earlier one into it, before the first start: your settings, saves and game folder are in it.
 
 ## Language
 
@@ -75,9 +79,9 @@ six tabs, each one list in sections with all its options in view.
 |---|---|
 | Display | *Screen*: window, borderless fullscreen or exclusive fullscreen; under it, the resolution (see "Display"). *Aspect ratio*: Auto, 16:9, 21:9, 32:9 or the original 4:3; under it, widescreen menus |
 | Graphics | *Picture quality*: render scale (50-200 %, see "Display"), texture filtering (sharp / smooth / as the game asks); *Advanced*: hidden surfaces (depth buffer or the game's polygon sorting), precise geometry. *Frame rate & VSync*: race frame rate (the game's own or interpolated) with, under it, the frame rate limit; VSync; frame rate display. *World & detail*: detail (maximum or the game's distance levels), world drawn (extended or the game's own lists). *Renderer*: the Claude Renderer (default) or the original Glide drawing; under it, camera collision |
-| Audio | *Volume*: master, music and sound effects. *Mixing*: sound-effect mixing (original 11 kHz, as in 1997, or full rate) |
+| Audio | *Volume*: master, music and sound effects. *Mixing*: sound-effect mixing (original 11 kHz, as in 1997, or full rate). *Rally Japan music*: its beat comes in with GO! (default), or the song starts at GO! or with the countdown |
 | Controls | *Keyboard & controller*: input mode, controller menu buttons, vibration (off, low, medium, high). *Controller dead zones*: steering, trigger; *Advanced*: remove the game's own dead zone. *Controller response*: steering sensitivity, steering and pedal response curves |
-| Gameplay | *Game*: unlock all content (all tracks, championships and the bonus car; your saved progress is not changed); race conditions (see "Race conditions"). *Driving*: autopilot; *Advanced*: simulation rate (33, 50 or 25 steps per second) |
+| Gameplay | *Game*: unlock all content (all tracks, championships and the bonus car; your saved progress is not changed); Lancia Stratos, Subaru Impreza and Rally Japan, two cars and a track made for this version, each with its own switch (see "New cars and a new track"; apply after a restart); opponents (see "The computer's drivers"; after a restart); race conditions (see "Race conditions"). *Driving*: autopilot; *Advanced*: simulation rate (33, 50 or 25 steps per second) |
 | CRT | *Shader*: CRT emulation on / off, library, shader, search, favourite, random shader. *Picture*: pixel size, aspect correction (and a custom ratio), scale, flip, orientation; *Keys, snapshot & profiles*: hold to compare, take snapshot, profile, save / load profile. *Parameters*: reset all, then every parameter of the shader, a page at a time (see "CRT emulation") |
 
 * **↑ ↓** (D-pad) select, **← →** (D-pad) change the value (**Enter** / **A**: next value),
@@ -101,7 +105,8 @@ start) and saved to `data\settings.ini`, which can also be edited by hand.
   their shadows, dust and tyre marks from the game's own data, as the game describes them
   each frame: positions and camera in floating point (nothing wobbles or jitters close to
   the camera), every object at its highest detail, a depth buffer for what is in front,
-  the scenery the game shows from any part of the track in view (less pop-in), the water's
+  the scenery the game shows from any part of the track in view, and on six of the original tracks
+  more of it by hand (less pop-in), the water's
   reflections, and the chase cameras kept in front of walls (*Camera collision*, under it).
   The look stays the original's: the same models, textures, colours and cameras.
 * **Original (Glide)**: the game draws as in 1997, through its 3dfx Glide code, rendered by
@@ -221,9 +226,49 @@ the game: the shaders work on the game's own frame, before the settings are draw
   optional limit). The picture is one step (30 ms) behind; Graphics > Race frame rate >
   Original shows the game's own frames instead. Gameplay > Simulation rate offers 50 and
   25 too. The menus run at 50 frames per second.
-* CD music plays from the disc image; no CD drive is needed.
+* CD music plays from the disc image; no CD drive is needed. Rally Japan has its own song, also
+  without the CD; the opening plays it too, its beat with the title's appearance.
 * All tracks, championships and the bonus car can be unlocked without touching your saved
   progress (Gameplay > Unlock all content); an autopilot (Tab) lets the game's AI drive.
+
+## New cars and a new track
+
+Three things were made for this version. They are part of the game from the start; each has a
+switch under F12 > Gameplay (applied at the next start), and with all three off the menus are those
+of 1997.
+
+* **The Lancia Stratos**: a sixth car, made to the measures of the 1997 ones (rear-wheel drive,
+  196 km/h).
+* **The Subaru Impreza**: a seventh one, with four-wheel drive (190 km/h: faster than the Skendell
+  and the Motrail, slower than the Shield). The list of cars shows five at a time and scrolls as you
+  move through it; a small arrow at its top or bottom says that there are more.
+* **The opening**: the race behind the title and the credits is on Rally Japan (with that option on) and
+  follows the Stratos and the Impreza by turns (those of the two that are on). The logo is the one of
+  your own game, whatever it is called in your country, with the anniversary's line below it.
+* **Replays** no longer have the bar with the camera's name (EXTERNAL, INCAR, ...) at the bottom.
+* **Rally Japan**: an eighth track, by day, at night and in fog. It is open from the start and
+  stands after the six rallies in every list of tracks; the Stadium stays the last one. It has its
+  own best times and laps. In the championship it is the seventh race of the last league, which has
+  eight races now; the first three leagues are as they were.
+
+With the new cars in the game, the six cars of a race are always six different ones (in 1997 some
+came twice).
+
+Your progress is in `CONFIG\CHOICE.DAT`, as the original game keeps it, and Japan's times are in
+`CONFIG\JAPAN.DAT` beside it (`CHOICE.BAK` is the progress as it was before the last session that saved). Best
+times and replays do keep a new car: a time set in one, and the replay of any race with one in it
+(nearly every race now, as the other drivers have them too), need this version and that car's switch
+on; with the switch off they show the Shield instead. An earlier version or the original game shows a
+wrong small picture beside such a time and cannot play such a replay.
+
+## The computer's drivers
+
+On every track the other cars have drivers made for this version. They know the road, brake for its
+corners and have practised with their own car: on the hardest difficulty expect to lose at first. The game's difficulty setting makes them slower, not clumsier. *Opponents: 1997* in the
+Gameplay options gives the seven original tracks their original drivers back; Rally Japan always has the
+new ones.
+
+A replay shows the race as it was driven, whoever drove it: also one saved with the original drivers.
 
 ## Troubleshooting
 

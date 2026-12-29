@@ -89,6 +89,8 @@ pub fn install(m: &mut Machine, enabled: bool) -> Result<(), String> {
     m.install_observer("championship won", CHAMPIONSHIP_WON, championship_won)?;
     m.install_observer("progress loaded", AFTER_LOAD, |m, _f, tramp| {
         tick(m);
+        crate::extracars::loaded(m);
+        crate::japan::records::loaded(m);
         HookResult::Resume(tramp)
     })?;
     if enabled {
@@ -164,6 +166,8 @@ fn save(m: &mut Machine, _f: &mut HookFrame, tramp: u32) -> HookResult {
             unsafe { mem::wr32(shadow + (addr - PROGRESS), v) };
         }
     }
+    crate::extracars::saving(m, shadow);
+    crate::japan::records::saving(m, shadow);
     crate::debug!("progress saved with the player's own values {:?}", m.unlock.real);
     HookResult::Resume(tramp)
 }

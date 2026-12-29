@@ -49,7 +49,7 @@ const TRACK: u32 = 0x1435c0;
 const CONDITION: u32 = 0x1435c4;
 /// Race kind: 1 arcade, 2 championship, 4 time attack (3 laps, with the ghost car), 8 time
 /// attack (free laps), 10h / 20h network / serial link, 40h split screen, 80h replay / demo.
-const RACE_FLAGS: u32 = 0x1436dc;
+pub(crate) const RACE_FLAGS: u32 = 0x1436dc;
 /// Laps of the race.
 const LAPS: u32 = 0x143714;
 /// The menu's mode: 0 championship, 1 arcade, 2 / 4 time attack (3 laps / free laps), 3
@@ -76,7 +76,7 @@ const LEADER_TIMES_LEN: u32 = 50;
 const SAVE_PROGRESS_CALL: u32 = 0x4152c;
 
 /// The game's tracks by [1435c0], as the track selection names them.
-const TRACK_NAMES: [&str; 7] = ["Rally Wales", "Rally Sweden", "Rally China", "Rally Canada", "Rally Italy", "Rally Arizona", "Stadium"];
+const TRACK_NAMES: [&str; 8] = ["Rally Wales", "Rally Sweden", "Rally China", "Rally Canada", "Rally Italy", "Rally Arizona", "Stadium", "Rally Japan"];
 
 fn rd(m: &Machine, link: u32) -> u32 {
     unsafe { mem::rd32(m.img.link(link)) }
@@ -113,6 +113,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     // `call 3b934` (relative, e8 03 a4 ff ff) -> five nops; the routine itself carries the
     // unlock option's observer (`crate::unlock`)
     m.patch("saved game (tool mode)", SAVE_PROGRESS_CALL, &[0xe8, 0x03, 0xa4, 0xff, 0xff], &[0x90; 5])?;
+    m.install_hook("race reload (tool mode)", AFTER_RACE, &AFTER_RACE_BYTES, after_race)?;
     crate::info!("tool mode: one car, free laps, no race end");
     Ok(())
 }
@@ -140,6 +141,44 @@ fn race_setup(m: &mut Machine, _f: &mut HookFrame, tramp: u32) -> HookResult {
     wr(m, LAPS, 1);
     wr(m, MENU_MODE, 4);
     HookResult::Resume(tramp)
+}
+
+/// Back to the start line: the pause menu's restart (race state bit 0: the race loop ends
+/// and `345d0` restarts the race without loading).
+pub fn request_restart(m: &mut Machine) {
+    wr(m, RACE_STATE, rd(m, RACE_STATE) | 1);
+}
+
+/// A reload asked for: the race's return (`4137c`) goes back into the race.
+static RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Load the race again from its files (the track editor's new track;
+/// `docs/re/track/loading.md`, "Reloading the race on demand"): the pause menu's Esci (race
+/// state bits 0 and 1: `345d0` leaves the race loop, unloads everything with `3a090` and
+/// returns), then the hook after the race's call goes straight back into `345d0`, which
+/// loads the track's files anew. The set-up (track, car, condition, the tool's one car) is
+/// kept.
+pub fn request_reload(m: &mut Machine) {
+    RELOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+    wr(m, RACE_STATE, rd(m, RACE_STATE) | 3);
+}
+
+/// The menu loop's `call 345d0` (the race) and what follows it: `mov edx, eax; test eax,
+/// eax; je 413a9` (10 bytes at `4137c`).
+const AFTER_RACE: u32 = 0x4137c;
+const AFTER_RACE_BYTES: [u8; 10] = [0x89, 0xc2, 0x85, 0xc0, 0x0f, 0x84, 0x23, 0x00, 0x00, 0x00];
+/// `call 345d0` (the race), for a reload.
+const RACE_CALL: u32 = 0x41377;
+
+/// After the race returned: back into the race when a reload is pending, otherwise the
+/// game's own way (the post-race menus at `413a9`, or `41386` for a failed race).
+fn after_race(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    f.edx = f.eax;
+    if f.eax == 0 && RELOAD.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return HookResult::Resume(m.img.link(RACE_CALL));
+    }
+    crate::trackedit::race_left();
+    HookResult::Resume(m.img.link(if f.eax == 0 { 0x413a9 } else { 0x41386 }))
 }
 
 /// `mov [ecx * 4 + 12ea64], eax` within the table only.
@@ -252,9 +291,7 @@ mod tests {
 
     #[test]
     fn track_names_follow_the_track_menu() {
-        // the track menu's table at 1231fc maps menu rows to tracks: 2 3 4 5 1 0 6
-        let rows = [2usize, 3, 4, 5, 1, 0, 6];
-        let menu: Vec<&str> = rows.iter().map(|&t| TRACK_NAMES[t]).collect();
-        assert_eq!(&menu[..4], &["Rally China", "Rally Canada", "Rally Italy", "Rally Arizona"]);
+        let menu = crate::japan::ROWS.map(|t| TRACK_NAMES[t as usize]);
+        assert_eq!(menu, ["Rally China", "Rally Canada", "Rally Italy", "Rally Arizona", "Rally Sweden", "Rally Wales", "Rally Japan", "Stadium"]);
     }
 }

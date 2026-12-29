@@ -9,39 +9,62 @@
 //! the single [`Machine`], which is only touched on that thread (from the trap handler and
 //! from hooks). Other host threads talk to it through explicit shared state.
 
+pub mod anniversary;
 pub mod autopilot;
+#[cfg(test)]
+mod bench;
+pub mod bridges;
 pub mod camera;
 pub mod cdaudio;
 /// The race's condition (day, night, fog) on demand.
 pub mod conditions;
 pub mod cpu;
 pub mod depth;
+pub mod drivers;
 pub mod events;
+pub mod extracars;
+pub mod framelog;
 pub mod guest;
 pub mod hmi;
 pub mod hooks;
+pub mod impreza;
 pub mod interp;
+pub mod japan;
 pub mod joystick;
+pub mod keepcar;
+pub mod loadscreen;
 pub mod lod;
 pub mod log;
+pub mod opponents;
 pub mod pacing;
+pub mod racelog;
 /// The road's line (the computer's cars' line round the track).
 pub mod road;
+pub mod roadheight;
+pub mod roundwheels;
 pub mod rumble;
 pub mod mem;
 pub mod native;
 pub mod glide;
 pub mod ports;
 pub mod profile;
+pub mod puffs;
+mod puffmotion;
 pub mod sampler;
 pub mod sel;
+pub mod signs;
+pub mod sites;
 pub mod segjit;
 pub mod subpixel;
 pub mod sos_digi;
+pub mod spr;
+pub mod stratos;
 pub mod services;
 pub mod time;
 pub mod toolmode;
+pub mod trackedit;
 pub mod trap;
+pub mod tunnels;
 pub mod ui2d;
 pub mod unlock;
 pub mod vfs;
@@ -112,6 +135,10 @@ pub struct Machine {
     pub widescreen: widescreen::Widescreen,
     pub options: GameOptions,
     pub unlock: unlock::Unlock,
+    /// The cars made for this version (`extracars`).
+    pub extracars: extracars::ExtraCars,
+    /// The track made for this version (`japan`).
+    pub japan: japan::Japan,
     /// Highest detail level for every object (`lod`).
     pub lod: lod::Lod,
     /// The extended visibility lists (`visibility`).
@@ -158,6 +185,14 @@ pub struct Machine {
 }
 
 static mut MACHINE: *mut Machine = std::ptr::null_mut();
+
+/// The game, with the graphics driver's threads in it, goes before other programs' work: a frame
+/// that has to wait for a processor is a frame late. It rests most of the time.
+fn before_others() {
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+    // SAFETY: this process's own handle
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+}
 
 /// The machine. Only valid on the guest thread after `boot` created it.
 #[allow(static_mut_refs)]
@@ -489,6 +524,15 @@ pub struct GameOptions {
     pub draw_distance: u32,
     /// All tracks and cars selectable (saved progress unchanged).
     pub unlock_all: bool,
+    /// An extra car, the Lancia Stratos (`stratos`, `extracars`).
+    pub stratos: bool,
+    /// An extra car, the Subaru Impreza (`impreza`, `extracars`).
+    pub impreza: bool,
+    /// An eighth track, Rally Japan: the scene it is made from (`japan`); `None`: not in the game.
+    pub rally_japan: Option<PathBuf>,
+    /// The folder with the laps the computer's new drivers have practised on the original tracks
+    /// (`drivers`); `None`: those keep their drivers of 1997.
+    pub drivers: Option<PathBuf>,
     /// Draw interpolated frames between the game's own (more than its simulation steps).
     pub interpolate: bool,
     /// Presented frames per second limit with VSync off (0 = none).
@@ -497,7 +541,7 @@ pub struct GameOptions {
 
 impl Default for GameOptions {
     fn default() -> Self {
-        GameOptions { draw_distance: 100, unlock_all: false, interpolate: false, fps_cap: 0 }
+        GameOptions { draw_distance: 100, unlock_all: false, stratos: false, impreza: false, rally_japan: None, drivers: None, interpolate: false, fps_cap: 0 }
     }
 }
 
@@ -557,6 +601,8 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         digi: sos_digi::Digi::new(cfg.audio.clone()),
         options: cfg.options.clone(),
         unlock: unlock::Unlock::default(),
+        extracars: extracars::ExtraCars::default(),
+        japan: japan::Japan::default(),
         lod: lod::Lod::default(),
         visibility: visibility::Visibility::default(),
         ui2d: ui2d::Ui2d::default(),
@@ -601,6 +647,7 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
     unsafe { MACHINE = &mut *m as *mut Machine };
     trap::install();
     (profile.install)(machine())?;
+    before_others();
 
     let regs = guest::EntryRegs { esp: (machine().stack_top - 64) & !15, eip: machine().img.entry, ..Default::default() };
     let (sb, st) = (machine().stack_base, machine().stack_top);

@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The race's condition (`[1435c4]`), track and car records (`[1435cc + 2Ch n]`: +0 model,
 /// +4 the number in its object name `auto<n>`), car count.
-const CONDITION: u32 = 0x1435c4;
+pub const CONDITION: u32 = 0x1435c4;
 const TRACK: u32 = 0x1435c0;
 const RACE_CARS: u32 = 0x1435cc;
 const CAR_COUNT: u32 = 0x1435bc;
@@ -172,6 +172,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
 /// At the track loader's entry (`edx` = load): the race's condition as the setting asks; a
 /// loading call starts a new race's live state.
 pub fn at_track_loader(m: &mut Machine, f: &HookFrame) {
+    // a replay's car that is switched off: the car that stands in for it is the one looked for
+    crate::extracars::replace_missing(m);
     let at = m.img.link(CONDITION);
     let race = unsafe { mem::rd32(at) };
     // a loading call: what the track's archives hold; a restart keeps the race's
@@ -226,17 +228,18 @@ fn assets(m: &Machine, bit: u32) -> Vec<(String, Vec<String>)> {
     let l = |a: u32| m.img.link(a);
     let install = String::from_utf8_lossy(&unsafe { mem::cstr(l(INSTALL), 200) }).into_owned();
     let track = rd(l(TRACK)) + 1;
+    // what the runtime adds to the game (the extra cars, Rally Japan) is in archives served from
+    // memory (`crate::vfs`), which are found by the path in capitals only
+    let archive = |name: String| format!("{install}\\gfx\\{name}").to_ascii_uppercase();
     let mut v = Vec::new();
     for n in 0..rd(l(CAR_COUNT)).min(6) {
         let (model, number) = (rd(l(RACE_CARS) + 0x2c * n), rd(l(RACE_CARS) + 0x2c * n + 4));
         let car = format!("AUTO{}", number + 1);
-        v.push((
-            format!("{install}\\gfx\\cars{}{bit}2.dat", model + 1),
-            ["HIC", "MLB", "3DX"].iter().map(|e| format!("{car}.{e}")).collect(),
-        ));
+        let path = archive(format!("cars{}{bit}2.dat", model + 1));
+        v.push((path, ["HIC", "MLB", "3DX"].iter().map(|e| format!("{car}.{e}")).collect()));
     }
-    v.push((format!("{install}\\gfx\\envp{track}{bit}2.dat"), vec!["ENV.HIC".into(), "ENV.MLB".into()]));
-    v.push((format!("{install}\\gfx\\map{track}2.dat"), vec![format!("MAP{track}{bit}.BCK")]));
+    v.push((archive(format!("envp{track}{bit}2.dat")), vec!["ENV.HIC".into(), "ENV.MLB".into()]));
+    v.push((archive(format!("map{track}2.dat")), vec![format!("MAP{track}{bit}.BCK")]));
     v
 }
 
@@ -254,6 +257,12 @@ fn missing(m: &Machine, bit: u32) -> Option<String> {
         }
     }
     None
+}
+
+/// What the race loaded last lacks, per night bit.
+#[cfg(test)]
+pub(crate) fn lacks() -> [Option<String>; 2] {
+    with(|l| l.lacks.clone())
 }
 
 /// At the start of each race frame (`crate::profile::strt3fx`'s frame-start observer): the
@@ -401,7 +410,7 @@ fn prepare(m: &mut Machine) -> Result<u32, String> {
         return Err(format!("{before} of the {SET_SLOTS} set slots in use, {needed} more needed"));
     }
     let call = |f: u32, eax: u32, edx: u32, ebx: u32| unsafe {
-        crate::guest::call_guest(l(f), eax, edx, ebx, 0)
+        crate::guest::call_guest(m as *const crate::Machine as *mut crate::Machine, l(f), eax, edx, ebx, 0)
     };
     let (cars, env, sky_other) = {
         // each car's other model
@@ -525,7 +534,7 @@ fn switch(m: &mut Machine, c: u32) {
                     _ => {}
                 }
             }
-            crate::guest::call_guest(l(FOG_COLOUR), colour, 0, 0, 0);
+            crate::guest::call_guest(m as *const crate::Machine as *mut crate::Machine, l(FOG_COLOUR), colour, 0, 0, 0);
             // the fog distance for the condition, as the race start sets it: each player's
             // camera set again in its own mode (the fog table built again from it)
             mem::wr32(l(FOG_TABLE_KEY), 0x7fff_ffff);
@@ -534,7 +543,7 @@ fn switch(m: &mut Machine, c: u32) {
                 let camera = rd(l(CAMERAS) + 4 * p);
                 if mem::readable(camera + CAMERA_MODE, 4) {
                     let mode = rd(camera + CAMERA_MODE);
-                    crate::guest::call_guest(l(SET_CAMERA_MODE), camera, mode, 0, 0);
+                    crate::guest::call_guest(m as *const crate::Machine as *mut crate::Machine, l(SET_CAMERA_MODE), camera, mode, 0, 0);
                 }
             }
             if new_bit != bit {

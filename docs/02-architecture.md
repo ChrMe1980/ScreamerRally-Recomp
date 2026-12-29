@@ -140,6 +140,9 @@ game itself still simulates 50 steps per second.
   presents. The picture is therefore one step (20 ms) behind the simulation. Camera cuts
   (big moves or turns), steps not following each other (menus, loading) and objects that
   jump (a reused smoke slot, a reset) are shown as they are instead of being swept.
+* The sign over the leading car ("1st") is part of the 2D drawing, but not repeated with it: in the
+  native renderer it is placed over its car in every frame and tested against the scene's depth
+  (`signs.rs`), so it moves with the car and walls hide it.
 * Drawing is not free of side effects (the camera code, the car drawing at `2d0bc` writes
   car state, segment translation patches code), so guest memory is protected: every
   allocation the guest gets is made with `MEM_WRITE_WATCH`. Once per step the runtime
@@ -149,9 +152,17 @@ game itself still simulates 50 steps per second.
   held while an extra frame is drawn (none is delivered while the guest thread is in the
   runtime anyway), sound calls do nothing, so the game cannot observe the extra frames.
 * VSync on: a frame is drawn only when the swap chain can take it without blocking (the
-  frame-latency waitable object, latency 1), and never after the game's next frame is due,
-  so presenting can never slow the game down. VSync off: frames as fast as possible, or
-  evenly spaced at the frame rate limit (`graphics.fps_cap`).
+  frame-latency waitable object, one frame waiting), and never after the game's next frame is
+  due, so presenting can never slow the game down. While the game computes its step (4 to 8 ms,
+  33 times a second) no frame can be made, and a display at 144 Hz wants one every 7 ms: a frame
+  that is finished right before the step and finds the place taken goes to the display one ahead
+  (`Backend::lend`, `sr_render::pacer`) and shows meanwhile. The frame after it waits for both.
+  The moment a frame shows is known from the display's refreshes, and the frame is a picture of
+  that moment, so the motion stays even. (Not with a frame rate limit, on a display that is
+  slower than the steps, or in exclusive fullscreen, where presents block: there as before.)
+  A second frame ahead brought nothing (measured in turn with one, 27 December 2026). The program
+  runs at "above normal" priority, so that other programs' work does not hold frames up. VSync
+  off: frames as fast as possible, or evenly spaced at the frame rate limit (`graphics.fps_cap`).
 * Cost (RTX 3090 class PC, 1280x720 window, 300 % draw distance): ~1.2 ms per extra frame
   (game drawing 0.7-0.9 ms, memory restore 0.2 ms, present 0.06 ms), so a race shows
   ~900-1000 frames per second with VSync off. Measured with `SR_SAMPLE=1` (a sampling
@@ -178,13 +189,15 @@ game itself still simulates 50 steps per second.
 * **Sound effects**: the HMI SOS digital API is replaced at function level. By default
   the voices are mixed as the game asks HMI's driver to (11025 Hz, nearest sample,
   saturating mix, each sample held for four 44.1 kHz frames), with the original volumes
-  and pans, scaled by the user's SFX volume; a full-rate mode is available.
+  and pans, scaled by the user's SFX volume. In a race the player's engine is given one loudness
+  whatever the car, and the other cars and the crowds step back (`sos_digi::balance`); a full-rate mode is available.
 * **MIDI** (HMI MIDI driver with OPL FM banks): unused. The game's song loader has no
   callers and its data contains no songs (RE notes); the driver is only initialised when a
   music card is configured, which the runtime does not do.
 * **CD music**: MSCDEX device-driver requests (play, stop, resume, Q-channel position,
   volume) are emulated. Audio is streamed straight from the user's image (MDF/BIN) or from
-  ripped WAV/FLAC files, with its own volume.
+  ripped WAV/FLAC files, with its own volume. Rally Japan has its own song
+  (`tracks/rally_japan.opus`, decoded by the crate `opus-pure`; docs/07-rally-japan.md).
 * **Keyboard**: host key events are fed into the virtual 8042, so the game's own IRQ1
   handler and key table work exactly as in 1997.
 * **Controller**: the game already reads an analog joystick through the gameport. XInput

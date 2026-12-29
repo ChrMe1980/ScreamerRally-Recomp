@@ -4,6 +4,7 @@ mod d3d;
 pub mod display;
 pub mod native;
 pub mod overlay;
+mod pacer;
 pub mod pixel_font;
 pub mod png;
 pub mod window;

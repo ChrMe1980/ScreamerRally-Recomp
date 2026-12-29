@@ -192,6 +192,17 @@ runtime; inferred = from disassembly only.
   smoothing state) ending in set_view; in camera modes 2 and 5 `349b8` hides the
   player's car around the drawing (20cfc / 20cd0).
 
+Signs over the cars: `4e224` starts with them (loop to `4e467`): `4e050` projects a point 500
+units ([121b66]) over the car onto the 320 x 200 grid (focal length 128), and between depths 128
+and 20000 the sprite is blitted there, rounded: the names in a network game (`4e2bb`), else "1st"
+over the leader (`4e40d`). It is part of the 2D drawing, made once per step and drawn over
+everything. In the native renderer `crate::signs` hangs it in the scene instead: placed anew in
+every frame, hidden by what is in front of it (`SR_SIGN_LOG=1`: its place in every frame).
+
+Loading screen: `3d854` (called at 41366) shows the picture with the track's times, then `345d0`
+loads the track (34604) and races. The load ends with a black frame. `loadscreen.rs`
+keeps the picture up for 3 seconds at least (that frame waits; not in the editors).
+
 Draw distance (`widescreen.rs`): set_far's argument is scaled (up to 300 %); the frustum
 rotation is switched to Q12 with corners stored / 4 (4x headroom) and the corners are
 rewritten every frame from the far distance and the widescreen extension; the object lists
@@ -430,6 +441,15 @@ sites in `crates/sr-runtime/src/profile/strt3fx.rs`.
   Set/GetPanLocation, d8586/d860c Set/GetSampleRate. The mixer itself is in the card
   driver loaded from `DRV\HMIDRV.386` (not used).
 * `b9f04 play(obj, id, channel, rate, volume, stop_previous)`: 58 call sites.
+* `ba618(obj, &{channel, x, z, angle, x', z', range, speed})` places a sound in the world as heard
+  from the camera: volume = the record's own (+a8) x (1 - distance / range)^2, pan 32768 - 32767
+  cos(1.87 (1 - side / range)), rate by the change of distance (Doppler). Callers: 2d8dd, each
+  car's engine (channel = the car's number, range 50000; the sample's ID is the car model's
+  number, + 19h on the road kinds 7, 0Dh, 22h and 2Bh), and 3637e, the sounds along the track (channels from 9, range
+  80000; IDs 40h / 41h are crowds). With so long a range the cars nearby are as loud as the
+  player's, whose engine the list's volumes make up to half as loud in one car as in another.
+  `sos_digi.rs` (`balance`) gives the player's engine one loudness, and the other cars' x 0.375 and
+  the track's x 0.45. `SR_SOUND_LOG=1`: every voice's volume, pan, rate and loudness.
 * MIDI (d6d4d, d79e9, d8b55-d9c54, `HMIMDRV.386`) is only initialised for a music card
   (`SETUP.CFG +0c`); music is CD audio. The driver set-up (ba99c) loads the OPL banks
   `melodic.bnk` / `drum.bnk` for devices A002h / A009h, but the song loader `baba8`
@@ -663,6 +683,16 @@ China).
   device open (13), IOCTL input 3 (media changed, audio disc info, track info, Q channel),
   read long (128) of sector 16 (CD check), play audio (132), stop (133).
 * Attract mode plays track 2 (LBA 116140, 20096 sectors).
+* `50d24(track, again)`: plays one track; [5107e] the track, [5109c] again and again. `50e60`: holds
+  it ([5108e] = 1), `50ec8`: goes on, `50ea8`: stops it (`50e60` twice). `50f30(left, right)`: volume
+  0-255 = [143728] >> 7. [51070]: no CD with music (then nothing is requested), [143730]: music on.
+* **When a race's music starts**: the loader stops the music at its beginning (`37206`) and starts the
+  race's as the last thing it does (`37916..3797a`), so it plays during the 3-2-1 already, not from
+  the GO. A restart does the same. The race's end stops it (`3a133`).
+* **When a piece ends before the race**: `50da0` (every race frame, `34cb8`, and in the menus) asks the
+  drive every 0.4 s whether it still plays; if not, the same track starts from its beginning.
+* The countdown is the race clock [1469d0] from 0 to 3.0 s ([120c90]); its first two steps after a load
+  are long (0.3 s each), so 3-2-1 takes about 2.5 s.
 
 ## Still unknown
 

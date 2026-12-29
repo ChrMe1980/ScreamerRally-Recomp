@@ -96,7 +96,8 @@ The contract is the crate **`crates/sr-scene`** (std only): `sr-runtime` builds 
   f64 origin), `static_fade` (visibility per static, decided by the runtime), `clock`
   and `env_phase` (animation); per `dynamics` entry `dynamic_fade` / `dynamic_backing`
   (moving objects' visibility), `dynamic_order` (the game's drawing order of puffs over
-  cars) and `dynamic_dissolve` (puffs between two steps' pictures).
+  cars), `dynamic_dissolve` (puffs between two steps' pictures) and `dynamic_env` (what each
+  car's windows reflect, on new tracks with a tunnel).
 * **Spaces:** world and model space are the game's (x left, y up, z back, left-handed);
   positions that are absolute are f64 (`Transform { basis: [f32; 9], origin: [f64; 3] }`,
   `Camera::pos`). View space is fixed: x right, y down, z forward. Each `Camera` +
@@ -276,8 +277,9 @@ Merged after the organiser's own checks (the Shield, close chase camera, mirror 
   change at most 1/4 of a switch with four frames per step (`strip_birth.png`); three GPU
   tests; mirror unchanged but for a faint puff; Glide path 48 of 48 frames byte-identical.
   Not changed: the Glide path with depth still hides the dust under the car and cuts far
-  puffs (its output must stay as it is). Open: a puff behind a low wall can show its lower
-  part on the ground in front of the wall's foot; the multiply-blend smoke variant (texture
+  puffs (its output must stay as it is). Since 2026-12-28 the puffs' films have pictures between
+  the game's (`crate::puffmotion`), and walls, rails and trunks in front hide them (the pixel
+  shader reads the depth drawn so far). Open: the multiply-blend smoke variant (texture
   +34h != 0, not seen) does not fade in or out; only Rally China checked.
 * Open, user's report (2026-11-21): **the objects' visibility is not good.** Far objects
   fade in too obviously, the user wants to see further than now, and some unwanted floating

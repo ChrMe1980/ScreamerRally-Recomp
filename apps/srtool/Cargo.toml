@@ -9,5 +9,6 @@ publish.workspace = true
 [dependencies]
 sr-disc.workspace = true
 sr-le.workspace = true
+sr-track = { path = "../../crates/sr-track" }
 sr-crt = { path = "../../crates/sr-crt" }
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel"] }

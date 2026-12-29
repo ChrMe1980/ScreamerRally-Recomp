@@ -111,8 +111,8 @@ pub struct MapStatic {
 /// Everything the editor shows of a race's world.
 #[derive(Clone, Debug, Default)]
 pub struct TrackMap {
-    /// Stable identity of the track (a hash of its visibility lists and statics): names the
-    /// saved edits.
+    /// Stable identity of the track: names the saved edits. A hash of its visibility lists and
+    /// statics ([`track_id`]), or [`JAPAN`].
     pub id: String,
     /// The track's name if known (else "track").
     pub name: String,
@@ -122,6 +122,9 @@ pub struct TrackMap {
     pub statics: Vec<MapStatic>,
     /// The designers' visibility list of every cell (`row * 256 + column`; empty: none).
     pub lists: Vec<Vec<u32>>,
+    /// The lists were found by looking ([`set_lists`]): a cell in them has something that shows, and
+    /// other things that do not; added by hand it is drawn whole.
+    pub partly: bool,
     /// World rectangle of all statics: x0, z0, x1, z1.
     pub bounds: [f32; 4],
     /// The road's line (`crate::road`: the computer's cars' line; `None`: not known).
@@ -191,7 +194,7 @@ impl TrackMap {
         }
         let mut lists = lists.to_vec();
         lists.resize(GRID * GRID, Vec::new());
-        TrackMap { id: track_id(&lists, statics.len()), name: name.to_string(), textures, materials, tris, statics: map_statics, lists, bounds, road: None }
+        TrackMap { id: track_id(&lists, statics.len()), name: name.to_string(), textures, materials, tris, statics: map_statics, lists, partly: false, bounds, road: None }
     }
 
     /// The cells holding objects.
@@ -520,7 +523,7 @@ impl Edits {
         let e = self.cams.entry(cam).or_default();
         e.add.remove(&cell);
         e.remove.remove(&cell);
-        if visible && !default {
+        if visible && (!default || map.partly) {
             e.add.insert(cell);
         } else if !visible && default {
             e.remove.insert(cell);
@@ -548,6 +551,11 @@ impl Edits {
 
     /// The saved form (`docs/05-visibility-editor.md`, "File").
     pub fn to_text(&self, id: &str, name: &str) -> String {
+        self.text(id, name, &Marks::new())
+    }
+
+    /// The same, with the marks there are for hidden cells.
+    fn text(&self, id: &str, name: &str, marks: &Marks) -> String {
         let mut s = String::from("# Screamer Rally visibility edits (docs/05-visibility-editor.md)\n");
         s += &format!("track {id} {name}\n");
         if self.road != RoadReach::default() {
@@ -560,6 +568,9 @@ impl Edits {
             }
             for c in &e.remove {
                 s += &format!(" -{},{}", c.0, c.1);
+                if let Some(mark) = marks.get(&(*cam, *c)) {
+                    s += &format!(",{mark:08x}");
+                }
             }
             s += "\n";
         }
@@ -568,8 +579,13 @@ impl Edits {
 
     /// Read the saved form; returns the edits and the track id written in it.
     pub fn from_text(text: &str) -> Result<(Edits, String), String> {
+        Self::parse(text).map(|(edits, id, _)| (edits, id))
+    }
+
+    fn parse(text: &str) -> Result<(Edits, String, Marks), String> {
         let mut edits = Edits::default();
         let mut id = String::new();
+        let mut marks = Marks::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -590,7 +606,11 @@ impl Edits {
                     for t in w {
                         let (sign, rest) = t.split_at(1);
                         let (r, c) = rest.split_once(',').ok_or_else(|| bad("cell"))?;
+                        let (c, mark) = c.split_once(',').map_or((c, None), |(c, mark)| (c, Some(mark)));
                         let cell = (num(Some(r)).ok_or_else(|| bad("cell row"))?, num(Some(c)).ok_or_else(|| bad("cell column"))?);
+                        if let Some(mark) = mark {
+                            marks.insert((cam, cell), u32::from_str_radix(mark, 16).map_err(|_| bad("cell mark"))?);
+                        }
                         match sign {
                             "+" => e.add.insert(cell),
                             "-" => e.remove.insert(cell),
@@ -604,8 +624,77 @@ impl Edits {
                 _ => return Err(bad("unknown line")),
             }
         }
-        Ok((edits, id))
+        Ok((edits, id, marks))
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Rally Japan, a track that changes
+
+/// The id of Rally Japan's map (`crate::japan`), whatever version of it is raced: its author goes
+/// on working on it, and the edits stay with it.
+///
+/// An edit names cells of the grid, so on another version it can be wrong. A cell added is not:
+/// drawing more hides nothing. A cell hidden from a camera cell is, when something was built
+/// there since, or what stood before it was taken away: a hole in the world. So every hidden cell
+/// is saved with a mark ([`mark`]) of what the edit relied on, and one whose mark is another on
+/// the version raced is left out ([`leave_out`]). The file keeps it: it holds again when that
+/// place is as it was.
+pub const JAPAN: &str = "rally-japan";
+
+/// The marks of hidden cells: (camera cell, hidden cell).
+type Marks = BTreeMap<(Cell, Cell), u32>;
+
+/// Statics of a smaller radius (3 m) do not hide a cell, wherever in the camera cell the eye is.
+const COVERS: f32 = 900.0;
+
+/// What hiding `cell` from camera cell `cam` relies on: what is in it, and everything that can
+/// stand before it (the statics large enough that reach into the way between any two points of
+/// the two cells). A hash of their places and sizes in whole units, in any order.
+fn mark(map: &TrackMap, cam: Cell, cell: Cell) -> u32 {
+    let middle = |c: Cell| {
+        let r = cell_rect(c);
+        [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]
+    };
+    let (a, b) = (middle(cam), middle(cell));
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len2 = d[0] * d[0] + d[1] * d[1];
+    let between = |s: &MapStatic| {
+        let p = [s.center[0] as f64 - a[0], s.center[2] as f64 - a[1]];
+        let t = if len2 > 0.0 { ((p[0] * d[0] + p[1] * d[1]) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        (p[0] - t * d[0]).hypot(p[1] - t * d[1]) <= CELL_SIZE * std::f64::consts::FRAC_1_SQRT_2 + s.radius as f64
+    };
+    let mut sum = 0u32;
+    for s in map.statics.iter().filter(|s| s.cell == cell || (s.radius >= COVERS && between(s))) {
+        // FNV-1a
+        let mut h = 0x811c_9dc5u32;
+        for v in [s.center[0], s.center[1], s.center[2], s.radius] {
+            for b in (v.round() as i32).to_le_bytes() {
+                h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+            }
+        }
+        sum = sum.wrapping_add(h);
+    }
+    sum
+}
+
+/// Takes the hidden cells out of `edits` whose mark is not theirs on `map` (or that have none);
+/// they come back with the marks they had. The marks left in `marks` are right.
+fn leave_out(map: &TrackMap, edits: &mut Edits, marks: &mut Marks) -> Marks {
+    let mut out = Marks::new();
+    for (&cam, e) in &mut edits.cams {
+        e.remove.retain(|&cell| {
+            let was = marks.get(&(cam, cell)).copied();
+            let fits = was == Some(mark(map, cam, cell));
+            if !fits {
+                marks.remove(&(cam, cell));
+                out.insert((cam, cell), was.unwrap_or(0));
+            }
+            fits
+        });
+    }
+    edits.cams.retain(|_, e| !e.is_empty());
+    out
 }
 
 /// How far from a camera cell's centre the road may pass for the road extension to start
@@ -718,12 +807,37 @@ struct Shared {
     saved: Edits,
     /// The track has a saved file (or edits were made): the game draws the effective lists.
     have_file: bool,
+    /// Rally Japan's only: the marks of the edits known so far, and the edits left out.
+    marks: Marks,
+    left_out: Marks,
     undo: Vec<Edits>,
     redo: Vec<Edits>,
     highlight: Option<Cell>,
     blink: bool,
     dir: Option<PathBuf>,
+    shipped: Option<PathBuf>,
     status: String,
+}
+
+impl Shared {
+    /// The edits of `map`'s track as they are saved: Rally Japan's with their marks, and with the
+    /// ones left out that no edit of now says otherwise about.
+    fn file_text(&mut self, map: &TrackMap) -> String {
+        if map.id != JAPAN {
+            return self.edits.to_text(&map.id, &map.name);
+        }
+        for (&cam, e) in &self.edits.cams {
+            for &cell in &e.remove {
+                self.marks.entry((cam, cell)).or_insert_with(|| mark(map, cam, cell));
+            }
+        }
+        let (mut all, mut marks) = (self.edits.clone(), self.marks.clone());
+        for (&(cam, cell), &mark) in self.left_out.iter().filter(|(k, _)| self.edits.edit_state(k.0, k.1).is_none()) {
+            all.cams.entry(cam).or_default().remove.insert(cell);
+            marks.insert((cam, cell), mark);
+        }
+        all.text(&map.id, &map.name, &marks)
+    }
 }
 
 static TOOL: AtomicBool = AtomicBool::new(false);
@@ -761,6 +875,21 @@ pub fn set_dir(dir: PathBuf) {
     with(|s| s.dir = Some(dir));
 }
 
+/// The program's own edits, for a track without edits in the data folder: any `*.vis` in this
+/// folder with the track's id in it.
+pub fn set_shipped(dir: PathBuf) {
+    with(|s| s.shipped = Some(dir));
+}
+
+fn shipped_for(s: &Shared, id: &str) -> Option<(PathBuf, String)> {
+    let files = std::fs::read_dir(s.shipped.as_ref()?).ok()?.flatten().map(|e| e.path());
+    files.filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vis"))).find_map(|p| {
+        let text = std::fs::read_to_string(&p).ok()?;
+        let its = text.lines().find_map(|l| l.trim().strip_prefix("track ")?.split_whitespace().next());
+        (its == Some(id)).then_some(()).map(|_| (p, text))
+    })
+}
+
 fn file_for(s: &Shared, id: &str) -> Option<PathBuf> {
     s.dir.as_ref().map(|d| d.join("visibility").join(format!("{id}.vis")))
 }
@@ -773,20 +902,34 @@ pub fn version() -> u64 {
 /// A race's map (at its start): replaces the previous one and loads the track's saved edits.
 pub fn publish_map(map: TrackMap) {
     with(|s| {
-        let path = file_for(s, &map.id);
-        let loaded = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        let (edits, have_file) = match loaded.map(|t| Edits::from_text(&t)) {
-            Some(Ok((e, id))) if id == map.id || id.is_empty() => (e, true),
-            Some(Ok((_, id))) => {
+        let own = file_for(s, &map.id).and_then(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)));
+        let (path, loaded) = own.or_else(|| shipped_for(s, &map.id)).unzip();
+        let (mut edits, mut have_file, mut marks) = match loaded.map(|t| Edits::parse(&t)) {
+            // (a file without edits: the player's, who does not want the program's)
+            Some(Ok((e, id, marks))) if id == map.id || id.is_empty() => {
+                let some = !e.is_empty();
+                (e, some, marks)
+            }
+            Some(Ok((_, id, _))) => {
                 crate::warn!("visibility edits: {:?} is for track {id}, not {}; ignored", path, map.id);
-                (Edits::default(), false)
+                Default::default()
             }
             Some(Err(e)) => {
                 crate::warn!("visibility edits: {:?} unreadable ({e}); ignored", path);
-                (Edits::default(), false)
+                Default::default()
             }
-            None => (Edits::default(), false),
+            None => Default::default(),
         };
+        s.left_out = Marks::new();
+        if map.id == JAPAN {
+            s.left_out = leave_out(&map, &mut edits, &mut marks);
+            have_file = !edits.is_empty();
+            if !s.left_out.is_empty() {
+                crate::warn!("visibility edits: {} sectors hidden on another version of the track do not fit this one: drawn here, kept in the file", s.left_out.len());
+                crate::debug!("visibility edits: left out (camera cell, sector): {:?}", s.left_out.keys().collect::<Vec<_>>());
+            }
+        }
+        s.marks = marks;
         crate::info!(
             "visibility edits: track {} ({}), {} cells with a list, road extension {} sectors ({} half sectors wide), {} camera cells edited{}; map {:.1} MB",
             map.id,
@@ -836,6 +979,30 @@ pub fn edits_active() -> bool {
 /// The effective list of camera cell `cam` (sorted entries; `None`: no map, or no list).
 pub fn effective_list(cam: Cell) -> Option<Vec<u32>> {
     with(|s| s.map.as_ref().and_then(|m| s.edits.effective(m, cam)))
+}
+
+/// What the edits say of camera cell `cam` ([`TrackMap::partly`]): the cells added, by hand or by
+/// the road extension, and those hidden.
+pub fn changes(cam: Cell) -> (Vec<Cell>, Vec<Cell>) {
+    with(|s| {
+        let Some(map) = s.map.as_ref() else { return Default::default() };
+        let mut add = road_extension(map, cam, s.edits.road).map_or_else(Vec::new, |r| r.cells.iter().copied().collect());
+        let own = s.edits.cams.get(&cam);
+        add.extend(own.iter().flat_map(|e| &e.add));
+        (add, own.map_or_else(Vec::new, |e| e.remove.iter().copied().collect()))
+    })
+}
+
+/// The race's lists, for a track whose own come later than its map (Rally Japan's,
+/// `crate::japan::sight`): one per cell of the grid, sorted.
+pub fn set_lists(lists: Vec<Vec<u32>>) {
+    with(|s| {
+        if let Some(map) = s.map.as_mut() {
+            let map = Arc::make_mut(map);
+            (map.lists, map.partly) = (lists, true);
+        }
+    });
+    bump();
 }
 
 /// Whether `cell` is drawn from camera cell `cam`.
@@ -963,10 +1130,15 @@ pub fn save() -> Result<PathBuf, String> {
     let r = with(|s| {
         let map = s.map.clone().ok_or("no track loaded")?;
         let path = file_for(s, &map.id).ok_or("no folder for the edits")?;
-        if s.edits.is_empty() {
+        if s.edits.is_empty() && s.left_out.is_empty() {
             // nothing edited (everything undone or reset): no file, so that normal play keeps
-            // the automatic rule for this track
-            if path.exists() {
+            // the automatic rule for this track (or a file that says so instead of the program's)
+            if shipped_for(s, &map.id).is_some() {
+                if let Some(d) = path.parent() {
+                    std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+                }
+                std::fs::write(&path, s.file_text(&map)).map_err(|e| format!("{}: {e}", path.display()))?;
+            } else if path.exists() {
                 std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             }
             s.saved = s.edits.clone();
@@ -976,9 +1148,9 @@ pub fn save() -> Result<PathBuf, String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        std::fs::write(&path, s.edits.to_text(&map.id, &map.name)).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&path, s.file_text(&map)).map_err(|e| format!("{}: {e}", path.display()))?;
         s.saved = s.edits.clone();
-        s.have_file = true;
+        s.have_file = !s.edits.is_empty();
         Ok(path)
     });
     bump();
@@ -1063,6 +1235,13 @@ mod tests {
         assert_eq!(default_cells(&m, (100, 100)), vec![entry((10, 10)), entry((100, 101)), entry((101, 100))]);
         assert_eq!(e.effective(&m, (100, 100)), None);
         assert!(e.visible(&m, (100, 100), (101, 100)) && !e.visible(&m, (100, 100), (100, 100)));
+        // lists found by looking say only that something of a cell shows: added, it is whole
+        let mut some = Edits::default();
+        let looked = TrackMap { lists: l.clone(), partly: true, ..Default::default() };
+        some.set(&looked, (10, 10), (10, 11), true);
+        assert_eq!(some.edit_state((10, 10), (10, 11)), Some(true));
+        some.set(&looked, (10, 10), (10, 11), false);
+        assert_eq!(some.edit_state((10, 10), (10, 11)), Some(false));
         // drawing what is drawn already changes nothing; hiding one: every other cell
         e.set(&m, (100, 100), (100, 101), true);
         assert!(e.is_empty());
@@ -1113,6 +1292,127 @@ mod tests {
         assert!(Edits::from_text("road 6").is_err());
         assert!(Edits::from_text("cam 1").is_err());
         assert!(Edits::from_text("cam 1 2 *3,4").is_err());
+    }
+
+    /// Rally Japan's edits through the game's own way (a race's map published, saved to the
+    /// file), over versions of the track.
+    /// The tests that set the shared state, one at a time.
+    static TEST_STATE: Mutex<()> = Mutex::new(());
+
+    /// The program's edits hold until the player has others, or none.
+    #[test]
+    fn the_programs_edits_and_the_players() {
+        let _one = TEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("sr-visedit-shipped-{}", std::process::id()));
+        let (data, tracks) = (root.join("data"), root.join("tracks"));
+        std::fs::create_dir_all(&tracks).unwrap();
+        std::fs::write(tracks.join("a.vis"), "track 00ff Rally Other\ncam 1 1 +2,2\n").unwrap();
+        std::fs::write(tracks.join("b.vis"), "# text\r\ntrack 1234 Rally Here\r\ncam 5 5 +6,6\r\n").unwrap();
+        std::fs::write(tracks.join("b.laps"), "track 1234").unwrap();
+        set_dir(data.clone());
+        set_shipped(tracks);
+        let race = |id: &str| {
+            publish_map(TrackMap { id: id.into(), name: "Rally Here".into(), lists: vec![Vec::new(); GRID * GRID], ..Default::default() });
+            (edits_active(), edits().cams.keys().copied().collect::<Vec<_>>())
+        };
+        assert_eq!(race("1234"), (true, vec![(5, 5)]));
+        assert_eq!(race("5678"), (false, vec![]));
+        // none, by the player's wish
+        race("1234");
+        reset_cameras(&[(5, 5)]);
+        let file = save().unwrap();
+        assert!(file.starts_with(&data) && file.exists());
+        assert_eq!(race("1234"), (false, vec![]));
+        // the player's own
+        std::fs::write(&file, "track 1234 Rally Here\ncam 7 7 +8,8\n").unwrap();
+        assert_eq!(race("1234"), (true, vec![(7, 7)]));
+        with(|s| s.shipped = None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hidden_cells_hold_while_their_place_stays_as_it_was() {
+        let _one = TEST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("sr-visedit-{}", std::process::id()));
+        set_dir(dir.clone());
+        let at = |c: Cell, dx: f32, radius: f32| {
+            let r = cell_rect(c);
+            MapStatic { cell: c, center: [(r[0] + r[2]) as f32 / 2.0 + dx, 0.0, (r[1] + r[3]) as f32 / 2.0], radius }
+        };
+        let (cam, far, other) = ((100, 100), (100, 110), (90, 100));
+        // the camera's ground, a wall and a lamp on the way to `far`, a house in each hidden cell
+        let first = vec![at(cam, 0.0, 5000.0), at((100, 105), 0.0, 6000.0), at((100, 104), 0.0, 200.0), at(far, 0.0, 4000.0), at(other, 0.0, 4000.0), at((120, 120), 0.0, 8000.0)];
+        let version = |statics: &[MapStatic]| TrackMap { id: JAPAN.into(), name: "Rally Japan".into(), statics: statics.to_vec(), lists: vec![Vec::new(); GRID * GRID], ..Default::default() };
+        let hidden = || edits().cams.get(&cam).map_or(Vec::new(), |e| e.remove.iter().copied().collect::<Vec<_>>());
+
+        publish_map(version(&first));
+        assert!(!edits_active());
+        assert!(apply(&[cam], &[far, other], false));
+        let file = save().unwrap();
+        assert_eq!(file, dir.join("visibility").join("rally-japan.vis"));
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let saved = read();
+        assert!(saved.contains("track rally-japan Rally Japan\n"), "{saved}");
+        // readers without the marks' meaning see the same cells
+        assert_eq!(Edits::from_text(&saved).unwrap(), (edits(), JAPAN.to_string()));
+
+        // the same track; and one changed where it does not matter: far away, a lamp moved, a
+        // small thing more on the way, its objects in another order
+        publish_map(version(&first));
+        assert_eq!((hidden(), edits_active()), (vec![other, far], true));
+        let mut next = first.clone();
+        next[5] = at((121, 120), 0.0, 8000.0);
+        next[2] = at((100, 104), 900.0, 200.0);
+        next.push(at((100, 107), 0.0, 500.0));
+        next.reverse();
+        publish_map(version(&next));
+        assert_eq!(hidden(), [other, far]);
+
+        // the wall is gone; or something new stands in the hidden cell, however small: that one is
+        // drawn, the other stays hidden
+        let mut open = first.clone();
+        open.remove(1);
+        let mut built = first.clone();
+        built.push(at(far, 1000.0, 100.0));
+        for changed in [&open, &built] {
+            publish_map(version(changed));
+            assert_eq!(hidden(), [other]);
+            assert!(visible(cam, far));
+            // saved with a new edit there: nothing is lost
+            assert!(apply(&[(101, 100)], &[other], false));
+            save().unwrap();
+            assert_eq!(read().lines().filter(|l| l.starts_with("cam ")).count(), 2);
+            // the place as it was: all hold again
+            publish_map(version(&first));
+            assert_eq!(hidden(), [other, far]);
+            assert_eq!(edits().cams.len(), 2);
+            reset_cameras(&[(101, 100)]);
+            save().unwrap();
+            assert_eq!(read(), saved);
+        }
+
+        // hidden again on the new version: its mark is that version's
+        publish_map(version(&open));
+        assert!(apply(&[cam], &[far], false));
+        save().unwrap();
+        publish_map(version(&open));
+        assert_eq!(hidden(), [other, far]);
+        publish_map(version(&first));
+        assert_eq!(hidden(), [other]);
+
+        // nothing fits: the game's own rule, and the file stays with what it holds
+        let bare = [at((10, 10), 0.0, 100.0)];
+        publish_map(version(&bare));
+        assert!(!edits_active() && edits().is_empty());
+        let before = read();
+        save().unwrap();
+        assert_eq!(read(), before);
+        assert!(!edits_active());
+        // a cell without a mark cannot be checked
+        std::fs::write(&file, "track rally-japan x\ncam 100 100 -90,100\n").unwrap();
+        publish_map(version(&first));
+        assert!(edits().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

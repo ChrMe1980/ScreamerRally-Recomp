@@ -52,8 +52,10 @@ pub trait Backend: Send {
     /// and skip the upload when it is called again with the same generation.
     /// `sprites`: the game's pictures blitted in this time, drawn from their own pixels
     /// first, in order (`crate::ui2d`; their pixels are not in `mask`). `pixels` is empty
-    /// when every written pixel is a sprite's.
-    fn lfb_write(&mut self, rect: (u32, u32, u32, u32), pixels: &[u16], mask: &[bool], parts: &[LfbPart], slot: Option<(u32, u64)>, sprites: &[Sprite2D]);
+    /// when every written pixel is a sprite's. `hang`: a sign over a car (`crate::signs`),
+    /// moved to its place and hidden by the scene in front of it.
+    #[allow(clippy::too_many_arguments)]
+    fn lfb_write(&mut self, rect: (u32, u32, u32, u32), pixels: &[u16], mask: &[bool], parts: &[LfbPart], slot: Option<(u32, u64)>, sprites: &[Sprite2D], hang: Option<crate::signs::Hang>);
     /// `grBufferSwap`: show the frame. `interval` is the game's requested swap interval.
     fn swap(&mut self, interval: u32);
     /// The game starts drawing a 3D view (`set_view`): the main view, the rear-view
@@ -70,6 +72,16 @@ pub trait Backend: Send {
     /// has taken the previous one), at most `timeout`. False = not before the timeout.
     fn wait_ready(&mut self, _timeout: std::time::Duration) -> bool {
         true
+    }
+    /// The next frame may be shown at once although the display has not taken the previous one: it
+    /// waits behind it, for a time in which no other can be made. False: that is not possible.
+    fn lend(&mut self) -> bool {
+        false
+    }
+    /// When a frame that is ready at `ready` will be on the screen, and the time between two of the
+    /// display's refreshes (`None`: not known, or VSync off).
+    fn next_shown(&self, _ready: std::time::Instant) -> Option<(std::time::Instant, std::time::Duration)> {
+        None
     }
 
     // ---- native renderer (docs/04-native-renderer.md, docs/re/native/integration.md) ----
@@ -149,7 +161,7 @@ impl Backend for NullBackend {
     }
     fn triangles(&mut self, _: &DrawContext, _: &[Vertex]) {}
     fn clear(&mut self, _: &DrawContext, _: u32, _: u8, _: u16) {}
-    fn lfb_write(&mut self, _: (u32, u32, u32, u32), _: &[u16], _: &[bool], _: &[LfbPart], _: Option<(u32, u64)>, _: &[Sprite2D]) {}
+    fn lfb_write(&mut self, _: (u32, u32, u32, u32), _: &[u16], _: &[bool], _: &[LfbPart], _: Option<(u32, u64)>, _: &[Sprite2D], _: Option<crate::signs::Hang>) {}
     fn swap(&mut self, _: u32) {}
     fn invalidate_textures(&mut self, _: u32, _: u32) {}
 }
@@ -173,6 +185,8 @@ pub struct Glide {
     lfb_locked_write: Option<u32>,
     lfb_addr: u32,
     pub frames: u64,
+    /// When the loading screen came up, until the next frame (`crate::loadscreen`).
+    pub loading_since: Option<std::time::Instant>,
     pub tris: u64,
     verts: Vec<Vertex>,
     trace_budget: Vec<u32>,
@@ -250,12 +264,16 @@ pub struct Glide {
     ui_owner: Vec<u16>,
     ui_expect: Vec<u16>,
     ui_box: Option<[i32; 4]>,
+    /// The car whose sign the game is drawing, and where each car's sign hangs in the frame
+    /// drawn now (`crate::signs`; None: out of sight).
+    sign: Option<usize>,
+    sign_places: [Option<crate::signs::Hang>; crate::signs::CARS],
 }
 
 /// Something drawn over the world (HUD, mirror), kept to be drawn again on extra frames.
 enum HudOp {
     Tris { st: GlideState, palette: Box<[u32; 256]>, palette_gen: u64, ncc: [[u8; 48]; 2], verts: Vec<Vertex> },
-    Lfb { rect: (u32, u32, u32, u32), pixels: Vec<u16>, mask: Vec<bool>, parts: Vec<LfbPart>, slot: (u32, u64), sprites: Vec<Sprite2D> },
+    Lfb { rect: (u32, u32, u32, u32), pixels: Vec<u16>, mask: Vec<bool>, parts: Vec<LfbPart>, slot: (u32, u64), sprites: Vec<Sprite2D>, sign: Option<usize> },
 }
 
 /// Return addresses of the sky / background quads (cb800 ff.): their texture coordinates
@@ -294,6 +312,30 @@ fn runs(used: &[bool], gap: u32) -> Vec<(u32, u32)> {
             Some(last) if i - last.1 < gap => last.1 = i + 1,
             _ => out.push((i, i + 1)),
         }
+    }
+    out
+}
+
+/// The bands of rows of an LFB image (`w` x `h`; `whole`: as wide as the screen) that its elements
+/// are looked for in: apart by four empty rows. A bar across the whole screen is a band of its own
+/// also where something narrower touches it: the garage has a line along the bottom of the screen,
+/// and the car's name comes up from there (stretched with the line until 2026-12-28).
+fn bands(mask: &[bool], w: u32, h: u32, whole: bool) -> Vec<(u32, u32)> {
+    let row = |y: u32| &mask[(y * w) as usize..][..w as usize];
+    let used: Vec<bool> = (0..h).map(|y| row(y).contains(&true)).collect();
+    let bar = |y: &u32| whole && !row(*y).contains(&false);
+    let mut out = Vec::new();
+    for (y0, y1) in runs(&used, 4) {
+        let a = y0 + (y0..y1).take_while(bar).count() as u32;
+        let b = y1 - (a..y1).rev().take_while(bar).count() as u32;
+        let reaches = |x: u32| (a..b).any(|y| row(y)[x as usize]);
+        if (a, b) == (y0, y1) || a == b || (reaches(0) && reaches(w - 1)) {
+            out.push((y0, y1));
+            continue;
+        }
+        out.extend((y0 < a).then_some((y0, a)));
+        out.extend(runs(&used[a as usize..b as usize], 4).into_iter().map(|(c, d)| (a + c, a + d)));
+        out.extend((b < y1).then_some((b, y1)));
     }
     out
 }
@@ -358,6 +400,7 @@ impl Glide {
             lfb_locked_write: None,
             lfb_addr,
             frames: 0,
+            loading_since: None,
             tris: 0,
             verts: Vec::with_capacity(4096),
             trace_budget: vec![8; n],
@@ -401,6 +444,8 @@ impl Glide {
             ui_owner: Vec::new(),
             ui_expect: Vec::new(),
             ui_box: None,
+            sign: None,
+            sign_places: Default::default(),
         }
     }
 
@@ -497,15 +542,23 @@ impl Glide {
         let rect = (x0 as u32, y0 as u32, bw as u32, bh as u32);
         // the HUD elements as the game's pixels make them (the pictures' stretched pixels
         // included: the same anchors as with the original scaling)
-        let parts = self.lfb_parts(rect, &mask);
+        // a sign over a car stays whole, wherever it is on the screen
+        let sign = self.sign;
+        let parts = match sign {
+            Some(_) => vec![LfbPart { x0: rect.0, x1: rect.0 + rect.2, y0: rect.1, y1: rect.1 + rect.3, anchor: 0 }],
+            None => self.lfb_parts(rect, &mask),
+        };
+        let place = sign.map(|n| self.sign_places[n]);
         let (pixels, mask, sprites) = if self.ui_ops.is_empty() { (pixels, mask, Vec::new()) } else { self.take_sprites(rect, pixels, mask, &parts) };
         if self.hud_recording {
             let n = self.hud_ops.iter().filter(|o| matches!(o, HudOp::Lfb { .. })).count() as u32;
             let slot = (n, self.frames);
-            self.backend.lfb_write(rect, &pixels, &mask, &parts, Some(slot), &sprites);
-            self.hud_ops.push(HudOp::Lfb { rect, pixels, mask, parts, slot, sprites });
-        } else {
-            self.backend.lfb_write(rect, &pixels, &mask, &parts, None, &sprites);
+            if place != Some(None) {
+                self.backend.lfb_write(rect, &pixels, &mask, &parts, Some(slot), &sprites, place.flatten());
+            }
+            self.hud_ops.push(HudOp::Lfb { rect, pixels, mask, parts, slot, sprites, sign });
+        } else if place != Some(None) {
+            self.backend.lfb_write(rect, &pixels, &mask, &parts, None, &sprites, place.flatten());
         }
     }
 
@@ -540,6 +593,8 @@ impl Glide {
                 ox as i64 * oy as i64
             };
             s.anchor = match parts.iter().filter(|p| overlap(p) > 0).max_by_key(|p| overlap(p)) {
+                // (just its first row in sight, on a bar that it is no part of)
+                Some(p) if p.anchor == 2 && s.dst[2] < self.width as f32 && s.dst[3] > (p.y1 - p.y0) as f32 => hud_anchor(cx0 as f32, (cx1 - 1) as f32),
                 Some(p) => p.anchor,
                 None if race => hud_anchor(cx0 as f32, (cx1 - 1) as f32),
                 None => 0,
@@ -561,9 +616,8 @@ impl Glide {
         if !(self.race_frame && self.hud_ext > 0.0) {
             return whole;
         }
-        let row_used: Vec<bool> = (0..h).map(|y| mask[(y * w) as usize..][..w as usize].iter().any(|&m| m)).collect();
         let mut parts = Vec::new();
-        for (y0, y1) in runs(&row_used, 4) {
+        for (y0, y1) in bands(mask, w, h, w == self.width) {
             let col_used: Vec<bool> = (0..w).map(|x| (y0..y1).any(|y| mask[(y * w + x) as usize])).collect();
             for (x0, x1) in runs(&col_used, LFB_ELEMENT_GAP) {
                 let (x0, x1, y0, y1) = (x0 + rx, x1 + rx, y0 + ry, y1 + ry);
@@ -686,10 +740,44 @@ impl Glide {
                     let ctx = DrawContext { st, tmu: &self.tmu, palette, palette_gen: *palette_gen, ncc, screen: (self.width, self.height), part: 0, kind: Default::default() };
                     self.backend.triangles(&ctx, verts);
                 }
-                HudOp::Lfb { rect, pixels, mask, parts, slot, sprites } => self.backend.lfb_write(*rect, pixels, mask, parts, Some(*slot), sprites),
+                HudOp::Lfb { rect, pixels, mask, parts, slot, sprites, sign } => {
+                    let place = sign.map(|n| self.sign_places[n]);
+                    if place != Some(None) {
+                        self.backend.lfb_write(*rect, pixels, mask, parts, Some(*slot), sprites, place.flatten());
+                    }
+                }
             }
         }
         self.last_hud = ops;
+    }
+
+    /// The game draws car `n`'s sign from here to `sign_end`; it hangs at `place`.
+    pub fn sign_begin(&mut self, n: usize, place: Option<crate::signs::Hang>) {
+        self.flush_tris();
+        if self.lfb_pending {
+            self.flush_lfb();
+        }
+        self.sign_place(n, place);
+        self.sign = Some(n);
+    }
+
+    pub fn sign_end(&mut self) {
+        if self.sign.is_some() {
+            if self.lfb_pending {
+                self.flush_lfb();
+            }
+            self.sign = None;
+        }
+    }
+
+    /// The last real frame drew car `n`'s sign.
+    pub fn has_sign(&self, n: usize) -> bool {
+        self.last_hud.iter().any(|o| matches!(o, HudOp::Lfb { sign: Some(k), .. } if *k == n))
+    }
+
+    /// Where car `n`'s sign hangs in the frame drawn now.
+    pub fn sign_place(&mut self, n: usize, place: Option<crate::signs::Hang>) {
+        self.sign_places[n] = place;
     }
 
     /// The rear-view mirror's view starts (`crate::widescreen`): mark it in the recording.
@@ -1104,10 +1192,13 @@ pub fn call(m: &mut Machine, f: &mut HookFrame, index: u32) -> HookResult {
     let was_race = g.race_frame;
     // a menu frame shown as interpolated frames (native renderer, `native::menus`)
     let mut menu_fill = false;
+    let mut held = false;
     if is_swap {
-        let interpolate = crate::interp::active(m, was_race);
-        menu_fill = !interpolate && crate::native::menus::extra_frames(m);
-        m.glide.as_mut().unwrap().suppress_present = interpolate || menu_fill;
+        // the track editor loads a new track under the car: the last picture stays
+        held = crate::keepcar::holding();
+        let interpolate = !held && crate::interp::active(m, was_race);
+        menu_fill = !held && !interpolate && crate::native::menus::extra_frames(m);
+        m.glide.as_mut().unwrap().suppress_present = interpolate || menu_fill || held;
     }
     let g = m.glide.as_mut().expect("glide not bound");
     let ret = match dispatch_hot(g, f, hot) {
@@ -1135,7 +1226,7 @@ pub fn call(m: &mut Machine, f: &mut HookFrame, index: u32) -> HookResult {
     }
     if is_swap {
         crate::trace_state(m);
-        if m.glide.as_ref().is_some_and(|g| g.suppress_present) {
+        if !held && m.glide.as_ref().is_some_and(|g| g.suppress_present) {
             if menu_fill { crate::native::menus::fill(m) } else { crate::interp::fill(m) }
         }
         hold(m);
@@ -1388,6 +1479,7 @@ fn dispatch(g: &mut Glide, f: &HookFrame, name: &str) -> Option<u32> {
                 g.flush_lfb();
             }
             if !g.suppress_present {
+                crate::loadscreen::hold(&mut g.loading_since);
                 g.backend.swap(a(1));
             }
             g.hud_recording = false;
@@ -1706,6 +1798,32 @@ mod tests {
     fn cover(t: &mut [Vertex; 3]) {
         let [a, b, c] = t;
         cover_screen(&mut [a, b, c], 640.0, 480.0);
+    }
+
+    /// A line across the screen is its own band also while something narrower touches it (the car's
+    /// name in the garage, coming up from the bottom); a picture as wide as the screen stays whole.
+    #[test]
+    fn a_line_across_the_screen_takes_nothing_with_it() {
+        let (w, h) = (640u32, 60u32);
+        let image = |boxes: &[[u32; 4]]| {
+            let mut m = vec![false; (w * h) as usize];
+            for &[x0, y0, x1, y1] in boxes {
+                (y0..y1).for_each(|y| m[(y * w + x0) as usize..(y * w + x1) as usize].fill(true));
+            }
+            m
+        };
+        let line = [0, 59, 640, 60];
+        let of = |boxes: &[[u32; 4]]| bands(&image(boxes), w, h, true);
+        // the name far above the line, near it, cut by it
+        assert_eq!(of(&[line, [132, 0, 506, 50]]), [(0, 50), (59, 60)]);
+        assert_eq!(of(&[line, [132, 5, 506, 58]]), [(5, 58), (59, 60)]);
+        assert_eq!(of(&[line, [132, 30, 506, 60]]), [(30, 59), (59, 60)]);
+        assert_eq!(of(&[line]), [(59, 60)]);
+        // a full-width picture with holes in the middle, and one that is all bar
+        assert_eq!(of(&[[0, 0, 640, 10], [0, 10, 200, 50], [440, 10, 640, 50], [0, 50, 640, 60]]), [(0, 60)]);
+        assert_eq!(of(&[[0, 20, 640, 40]]), [(20, 40)]);
+        // an image narrower than the screen has no such bars
+        assert_eq!(bands(&image(&[line, [132, 30, 506, 60]]), w, h, false), [(30, 60)]);
     }
 
     #[test]

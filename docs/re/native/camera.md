@@ -9,6 +9,11 @@ into the game). Code: `crates/sr-runtime/src/native/camera.rs`; setting
 "Renderer"; on by default, effective only with the native renderer). Link addresses as in
 `docs/re/strt3fx.md`.
 
+In **Rally Japan** the replay cameras that go round or beside the car (mode 1, less than 1700 units
+from it) are corrected in the same way: the game puts them at a fixed height over the car whatever
+the ground beside it does. `sr_track::tv` plans them where there is room; this is for a car that is
+off the road, on a slope or against a wall. The original tracks' replay cameras are as they were.
+
 ## What the game's cameras do (measured)
 
 `SR_CAMERA_PROBE=N` logs every N game frames the view's camera object `[1296bc + 4 v]`, its

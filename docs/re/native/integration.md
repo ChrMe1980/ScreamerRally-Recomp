@@ -75,7 +75,8 @@ own `FrameData` (its camera is updated by the game only after the main view: `23
 view 2 runs after the HUD), so a game frame makes two `begin_frame` calls.
 
 `FrameData`: `views` = the one view; `static_fade` (below); `clock` = `[1473a0] & 3FFFh`;
-`env_phase` = the player's car instance +3Ch (the first `auto*` entry of the scene table);
+`env_phase` = the player's car instance +3Ch (the first `auto*` entry of the scene table;
+the other cars' own go in `dynamic_env` where they differ, `dynamics.md`, "Reflections");
 `dynamics` and `meshes` empty (wave 3).
 
 ## Cameras and projections

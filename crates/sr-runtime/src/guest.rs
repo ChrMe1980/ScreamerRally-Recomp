@@ -147,8 +147,22 @@ pub unsafe extern "C" fn call_on_stack(func: u32, stack_top: u32, mode: u32, fpu
 
 /// Call guest code at `func` from a hook handler (on the guest thread and stack) with
 /// Watcom register arguments; returns EAX. The guest preserves the other registers.
+///
+/// `m` is the machine as the caller holds it. The guest runs into our hooks, which get it from
+/// `crate::machine()`: without the pointer in the call the compiler takes a `&mut Machine` of the
+/// caller for its own, and what it writes for the hooks to read (`force_mirror = true; call;
+/// force_mirror = false`) for never read. It left such a line out on 2026-12-28, and the
+/// rear-view mirror of the extra frames was drawn beside its frame.
+///
+/// # Safety
+/// On the guest thread; `func` is guest code that returns.
+pub unsafe fn call_guest(m: *mut crate::Machine, func: u32, eax: u32, edx: u32, ebx: u32, ecx: u32) -> u32 {
+    unsafe { call_guest_asm(func, eax, edx, ebx, ecx, m as *mut core::ffi::c_void) }
+}
+
+/// (`seen`: not used here, but the compiler must take what it points to for read and changed)
 #[unsafe(naked)]
-pub unsafe extern "C" fn call_guest(func: u32, eax: u32, edx: u32, ebx: u32, ecx: u32) -> u32 {
+unsafe extern "C" fn call_guest_asm(func: u32, eax: u32, edx: u32, ebx: u32, ecx: u32, seen: *mut core::ffi::c_void) -> u32 {
     naked_asm!(
         "push ebp",
         "push ebx",
@@ -207,4 +221,43 @@ pub unsafe fn set_stack_bounds(base: u32, limit: u32) -> (u32, u32) {
         );
     }
     (old_base, old_limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Notes {
+        flag: u32,
+    }
+
+    static mut NOTES: *mut Notes = core::ptr::null_mut();
+
+    /// Stands for a hook: reads the note through the global pointer, and leaves another.
+    unsafe extern "C" fn hook() -> u32 {
+        unsafe {
+            let n = NOTES;
+            let seen = (*n).flag;
+            (*n).flag = 7;
+            seen
+        }
+    }
+
+    #[inline(never)]
+    fn note_and_call(n: &mut Notes) -> (u32, u32) {
+        n.flag = 1;
+        let seen = unsafe { call_guest_asm(hook as *const () as u32, 0, 0, 0, 0, n as *mut Notes as *mut core::ffi::c_void) };
+        let left = n.flag;
+        n.flag = 0;
+        (seen, left)
+    }
+
+    /// What is written before a call for a hook to read is there during the call, and what the
+    /// hook writes is there after it (see `call_guest`; only optimised builds went wrong).
+    #[test]
+    fn a_hook_sees_what_the_caller_noted() {
+        let mut n = Notes { flag: 0 };
+        unsafe { NOTES = &mut n };
+        assert_eq!(note_and_call(&mut n), (1, 7));
+    }
 }

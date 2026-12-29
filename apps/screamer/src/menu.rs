@@ -200,7 +200,7 @@ pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
             rows: vec![
                 section("Volume"),
                 top(number("master", "Master volume", pct(s.master_volume), (0, 100, 5), "%", "On top of the game's own volume settings.")),
-                top(number("music", "Music (CD)", pct(s.music_volume), (0, 100, 5), "%", "The original CD soundtrack, read from your disc image.")),
+                top(number("music", "Music", pct(s.music_volume), (0, 100, 5), "%", "The CD soundtrack (from your disc image) and Rally Japan's own song.")),
                 top(number("sfx", "Sound effects", pct(s.sfx_volume), (0, 100, 5), "%", "Engines, collisions, menus.")),
                 section("Mixing"),
                 top(choice(
@@ -209,6 +209,14 @@ pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                     &["Original (11 kHz)", "Full rate (44.1 kHz)"],
                     (!s.original_mixing) as usize,
                     "Original: mixed at 11025 Hz like the 1997 sound driver. Full: smoother pitch changes.",
+                )),
+                section("Rally Japan"),
+                top(choice(
+                    "japan_music",
+                    "Rally Japan music",
+                    &["Beat on GO!", "Starts at GO!", "Starts with countdown"],
+                    s.song_start as usize,
+                    "The other tracks' music starts with the countdown. From the next race or restart.",
                 )),
             ],
         },
@@ -264,6 +272,34 @@ pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                     ON_OFF,
                     s.unlock_all as usize,
                     "All tracks, championships and the bonus car. Your saved progress is not changed.",
+                )),
+                top(choice(
+                    "stratos",
+                    "Lancia Stratos",
+                    ON_OFF,
+                    s.stratos as usize,
+                    "A sixth car to choose, made for this version. Applies after a restart.",
+                )),
+                top(choice(
+                    "impreza",
+                    "Subaru Impreza",
+                    ON_OFF,
+                    s.impreza as usize,
+                    "Another car to choose, made for this version too. Applies after a restart.",
+                )),
+                top(choice(
+                    "rally_japan",
+                    "Rally Japan",
+                    ON_OFF,
+                    s.rally_japan as usize,
+                    "An eighth track, made for this version. Applies after a restart.",
+                )),
+                top(choice(
+                    "opponents",
+                    "Opponents",
+                    &["New", "1997"],
+                    !s.new_drivers as usize,
+                    "Who drives the computer's cars on the original tracks: much better drivers, or those of 1997. After a restart.",
                 )),
                 top(choice(
                     "conditions",
@@ -434,6 +470,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.original_mixing = index(menu, "mixing") == 0;
                 ctx.audio.set_original_mixing(s.original_mixing);
             }
+            "japan_music" => {
+                s.song_start = sr_runtime::japan::song::Start::ALL[index(menu, "japan_music").min(2)];
+                sr_runtime::japan::song::set_start(s.song_start);
+            }
             "input" => s.input = [InputMode::Auto, InputMode::Keyboard, InputMode::Controller][index(menu, "input").min(2)],
             "menu_buttons" => s.menu_buttons = index(menu, "menu_buttons") == 1,
             "steer_dead_zone" => s.pad.steer_dead_zone = num(menu, id) as f32 / 100.0,
@@ -458,12 +498,16 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.unlock_all = index(menu, "unlock_all") == 1;
                 sr_runtime::unlock::set_enabled(s.unlock_all);
             }
+            "stratos" => s.stratos = index(menu, "stratos") == 1,
+            "impreza" => s.impreza = index(menu, "impreza") == 1,
+            "rally_japan" => s.rally_japan = index(menu, "rally_japan") == 1,
+            "opponents" => s.new_drivers = index(menu, "opponents") == 0,
             _ => {}
         }
     }
     *ctx.pad.lock().unwrap() = s.pad.clone();
     update_inactive(menu);
-    menu.status = match std::fs::write(&ctx.path, s.to_ini()) {
+    menu.status = match s.save(&ctx.path) {
         Ok(()) => crt_note.unwrap_or_else(|| note.unwrap_or("Saved").into()),
         Err(e) => format!("Not saved: {e}"),
     };
@@ -496,12 +540,12 @@ mod tests {
         // every option `apply` knows is in the menu
         for id in [
             "mode", "resolution", "wide_menus", "aspect", "render_scale", "filter", "vsync", "frame_rate", "depth", "detail", "visibility", "precise", "renderer", "show_fps", "fps_cap", "master",
-            "music", "sfx", "mixing", "input", "menu_buttons", "steer_dead_zone", "trigger_dead_zone", "steer_sensitivity", "steer_curve", "pedal_curve", "compensate", "sim_rate",
-            "autopilot", "unlock_all", "conditions", "vibration", "camera_collision",
+            "music", "sfx", "mixing", "japan_music", "input", "menu_buttons", "steer_dead_zone", "trigger_dead_zone", "steer_sensitivity", "steer_curve", "pedal_curve", "compensate", "sim_rate",
+            "autopilot", "unlock_all", "stratos", "impreza", "rally_japan", "opponents", "conditions", "vibration", "camera_collision",
         ] {
             assert!(ids.contains(&id), "{id} missing");
         }
-        assert_eq!(ids.len(), 33);
+        assert_eq!(ids.len(), 38);
         // every tab, every group open, without scrolling at 720p, 1080p and 2160p, 16:9 and 4:3
         for (w, h, scale) in [(1280, 720, 2), (960, 720, 2), (1920, 1080, 2), (1440, 1080, 2), (3840, 2160, 4), (2880, 2160, 4)] {
             let l = Layout::new(&m, w, h);

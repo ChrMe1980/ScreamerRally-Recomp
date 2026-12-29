@@ -17,6 +17,8 @@ pub struct GpuTimer {
     pending: std::collections::VecDeque<usize>,
     free: Vec<usize>,
     open: Option<usize>,
+    /// Per set: what [`GpuTimer::end_as`] called it.
+    names: Vec<u64>,
 }
 
 /// `GetData` without flushing, telling "not ready" (S_FALSE) from success (the `windows`
@@ -37,7 +39,7 @@ impl GpuTimer {
         for _ in 0..8 {
             sets.push(QuerySet { disjoint: make(D3D11_QUERY_TIMESTAMP_DISJOINT)?, t0: make(D3D11_QUERY_TIMESTAMP)?, t1: make(D3D11_QUERY_TIMESTAMP)? });
         }
-        Ok(GpuTimer { free: (0..sets.len()).rev().collect(), sets, pending: Default::default(), open: None })
+        Ok(GpuTimer { free: (0..sets.len()).rev().collect(), names: vec![0; sets.len()], sets, pending: Default::default(), open: None })
     }
 
     /// Start measuring (skipped while all query sets wait for results).
@@ -56,7 +58,13 @@ impl GpuTimer {
     }
 
     pub fn end(&mut self, ctx: &ID3D11DeviceContext) {
+        self.end_as(ctx, 0);
+    }
+
+    /// [`GpuTimer::end`], with a number that [`GpuTimer::poll_named`] gives back.
+    pub fn end_as(&mut self, ctx: &ID3D11DeviceContext, name: u64) {
         if let Some(i) = self.open.take() {
+            self.names[i] = name;
             let s = &self.sets[i];
             unsafe {
                 ctx.End(&s.t1);
@@ -68,6 +76,10 @@ impl GpuTimer {
 
     /// Finished measurements since the last call, in milliseconds (disjoint ones dropped).
     pub fn poll(&mut self, ctx: &ID3D11DeviceContext) -> Vec<f64> {
+        self.poll_named(ctx).into_iter().map(|v| v.1).collect()
+    }
+
+    pub fn poll_named(&mut self, ctx: &ID3D11DeviceContext) -> Vec<(u64, f64)> {
         let mut out = Vec::new();
         while let Some(&i) = self.pending.front() {
             let s = &self.sets[i];
@@ -83,7 +95,7 @@ impl GpuTimer {
             self.pending.pop_front();
             self.free.push(i);
             if !dj.Disjoint.as_bool() && dj.Frequency > 0 && b >= a {
-                out.push((b - a) as f64 * 1000.0 / dj.Frequency as f64);
+                out.push((self.names[i], (b - a) as f64 * 1000.0 / dj.Frequency as f64));
             }
         }
         out

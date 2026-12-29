@@ -17,6 +17,11 @@ cbuffer ViewCb : register(b0)
     float4 fog_color;   // rgb
     float4 fog_table[16];
     uint4  misc;        // x: animation clock, y: env phase, z: V_* flags, w: static fades given
+    float4 sun;         // F_SUN (sr-scene's SunLight): xyz towards the sun (world), w: back
+    float4 sun_direct;  // rgb
+    float4 sun_sky;     // rgb
+    float4 sun_ground;  // rgb
+    float4 vp;          // the viewport in target pixels: left, top, width, height
 };
 
 #define V_MIRROR  1
@@ -42,6 +47,9 @@ struct Xform
                         // bits): fade (bits 0-7, with V_DYN_FADES), tested object + 1 (8-31)
     float4 dissolve;    // dynamic instances (FrameData::dynamic_dissolve): x, y the earlier and
                         // later step's phase (int bits), z t, w (uint bits) DISSOLVE_*
+    float4 env;         // the reflection map's pictures (FrameData::dynamic_env): the share of
+                        // the second at a point of the model, dot(env, (p, 1)), not clamped
+    uint2  env_phase;   // the animation values of the first and the second
 };
 
 #define DISSOLVE_ON   1
@@ -69,6 +77,8 @@ struct Mat
 #define F_ANIM_ENV 64
 #define F_STAND    128
 #define F_NOFOG    256
+#define F_SUN      512
+#define F_UPRIGHT  1024
 
 #define STATIC_BIT 0x80000000u
 
@@ -81,6 +91,9 @@ StructuredBuffer<float3> normals      : register(t5);   // per vertex (SV_Vertex
 StructuredBuffer<uint>   frame_slices : register(t6);   // animation frames' layers
 StructuredBuffer<uint>   backing      : register(t7);   // per static: pass (bits 0-1), tests (2, 3), test slot (8-31)
 StructuredBuffer<float>  dyn_tops     : register(t8);   // per tested moving object: its base's top (frame space y)
+// what the opaque passes drew, while the puffs are (ps_main, F_STAND); not bound otherwise: 0
+Texture2D<float>         drawn_depth  : register(t9);
+Texture2D<uint2>         drawn_class  : register(t10);  // y: the stencil (renderer.rs ST_*)
 SamplerState             samp         : register(s0);
 
 // ---- formulas shared with the unit tests (prepare.rs has the CPU references) ----
@@ -147,14 +160,20 @@ struct PsIn
     // earlier step, there at the later one, -); t < 0: none
     nointerpolation uint slice0 : PREVSLICE;
     nointerpolation float4 dslv : DISSOLVE;
+    // a reflection of two pictures: the share of `slice` (the rest is `slice0`'s), clamped
+    // per pixel: the edge between them is a plane in the world
+    float  share : ENVSHARE;
+    // F_STAND: the height of the ground under the object, from the eye (world axes, y up)
+    nointerpolation float ground : GROUND;
     float2 cd    : SV_ClipDistance0;    // near, far
 };
 
-// A material's animation frame layer for animation value `phase` (negative: the clock).
-uint anim_slice(Mat m, int phase)
+// A material's animation frame layer for animation value `phase` (negative: the clock) or,
+// of the reflection map, `env_phase`.
+uint anim_slice(Mat m, int phase, uint env_phase)
 {
     bool env = (m.flags & F_ANIM_ENV) != 0;
-    uint val = env ? misc.y : (phase >= 0 ? (uint)phase : misc.x);
+    uint val = env ? env_phase : (phase >= 0 ? (uint)phase : misc.x);
     return frame_slices[m.anim_first + anim_frame(m.anim_count, val, env ? 16 : 14)];
 }
 
@@ -194,6 +213,17 @@ PsIn vs_main(VsIn v)
         f = float3(dot(x.r0.xyz, v.pos), dot(x.r1.xyz, v.pos), dot(x.r2.xyz, v.pos));    // around the camera
     else
         f = float3(dot(x.r0, p), dot(x.r1, p), dot(x.r2, p)) + offset.xyz;
+    // a picture that turns to the eye (Material::upright): the "normal" is the vertex's place
+    // beside its axis (x, z) and how far to the right it is as seen from the front (y); the
+    // way from the eye (f is relative to it) to the axis turned a quarter is that right side
+    if (m.flags & F_UPRIGHT)
+    {
+        float3 n = normals[v.vid];
+        float3 side = float3(dot(x.r0.xyz, float3(n.x, 0, n.z)), 0, dot(x.r2.xyz, float3(n.x, 0, n.z)));
+        float2 axis = f.xz - side.xz;
+        float2 d = axis / max(length(axis), 1.0);
+        f.xz = axis + n.y * float2(d.y, -d.x);
+    }
     float3 e = float3(dot(rot0.xyz, f), dot(rot1.xyz, f), dot(rot2.xyz, f));
     float z = e.z;
     // depth after the divide by w = z: offset.w / z, decals tested as if `pull` units nearer
@@ -205,11 +235,13 @@ PsIn vs_main(VsIn v)
     // the eye the ratio's limit z / zd = 4. The pull is the material's scaled per draw
     // (DrawCb: moving objects' rules, renderer.rs ST_*).
     float pull = m.pull * draw.x + draw.y;
+    PsIn o;
     // a card standing on the ground (Layer::Decal::stand, the puffs), seen from above its
     // base: below the horizontal plane through the base, the depth where the view ray meets
     // that plane (f is relative to the eye, world axes, y up; the ray meets the plane at the
     // fraction g / f.y of the way to the vertex), so the ground it stands on does not cut it
     float zt = z;
+    o.ground = x.r1.w + offset.y - m.stand;
     if ((m.flags & F_STAND) && pull > 0.0 && !(s & STATIC_BIT))
     {
         float g = x.r1.w + offset.y - m.stand;
@@ -218,9 +250,15 @@ PsIn vs_main(VsIn v)
     }
     float zd = pull > 0.0 ? max(zt - pull, z * 0.25) : z;
     float zc = pull > 0.0 ? (zd > 0.0 ? offset.w * z / zd : 4.0 * offset.w) : offset.w;
-    PsIn o;
     o.pos = float4(e.x * proj.x + z * proj.y, e.y * proj.z + z * proj.w, zc, z);
     o.color = v.color;
+    // Combine::Sunlit: the colour is the corner's normal; sr-track's `Shading::colour`
+    if (m.flags & F_SUN)
+    {
+        float3 n = normalize(v.color.rgb * 2.0 - 1.0);
+        float d = dot(n, sun.xyz);
+        o.color.rgb = lerp(sun_ground.rgb, sun_sky.rgb, n.y * 0.5 + 0.5) * (1.0 + sun.w * min(d, 0.0)) + sun_direct.rgb * max(d, 0.0);
+    }
     o.uv = v.uv;
     o.depth = z;
     o.mat = v.mat;
@@ -230,16 +268,23 @@ PsIn vs_main(VsIn v)
     o.slice = m.slice;
     o.slice0 = m.slice;
     o.dslv = float4(-1.0, 0.0, 0.0, 0.0);
+    o.share = 1.0;
     if (m.flags & F_ANIM)
     {
         if ((dbits & DISSOLVE_ON) && !(m.flags & F_ANIM_ENV))
         {
-            o.slice0 = anim_slice(m, asint(x.dissolve.x));
-            o.slice = anim_slice(m, asint(x.dissolve.y));
+            o.slice0 = anim_slice(m, asint(x.dissolve.x), misc.y);
+            o.slice = anim_slice(m, asint(x.dissolve.y), misc.y);
+        }
+        else if ((m.flags & F_ANIM_ENV) && !(s & STATIC_BIT))
+        {
+            o.slice0 = anim_slice(m, phase, x.env_phase.x);
+            o.slice = anim_slice(m, phase, x.env_phase.y);
+            o.share = dot(x.env, p);
         }
         else
         {
-            o.slice = anim_slice(m, phase);
+            o.slice = anim_slice(m, phase, misc.y);
             o.slice0 = o.slice;
         }
     }
@@ -274,6 +319,64 @@ float fog_from_w(float w)
     return lerp(fog_table[a >> 2][a & 3], fog_table[b >> 2][b & 3], t);
 }
 
+// ---- the puffs behind walls (docs/re/native/dynamics.md, "Smoke and dust puffs") ----
+
+// A puff's card shows over what is up to its pull (500 units) nearer, so that uneven ground
+// does not cut it. What stands up is not ground: behind that nothing of the puff shows.
+
+static const float WALL_NEARER = 20.0;      // a wall this much nearer begins to hide ...
+static const float WALL_HIDES = 80.0;       // ... and hides all; no hard line where it meets the card
+static const float FOOT = 100.0;            // what is lower over the ground than this (33 cm: kerbs) hides nothing
+
+// Two neighbours of a pixel on one side go on as the plane through it does: 1 / z is linear on
+// the screen. x: the slope per pixel, y: how far from a plane.
+float2 plane_side(float c, float a, float b)
+{
+    return float2(a - c, abs(b - 2.0 * a + c));
+}
+
+// Does what is drawn at pixel p stand up (steeper than about 53 degrees), or is it something thin?
+bool stands_up(int2 p)
+{
+    float c = drawn_depth.Load(int3(p, 0));
+    float2 g;
+    for (uint k = 0; k < 2; k++)
+    {
+        int2 s = k == 0 ? int2(1, 0) : int2(0, 1);
+        float2 l = plane_side(c, drawn_depth.Load(int3(p - s, 0)), drawn_depth.Load(int3(p - 2 * s, 0)));
+        float2 r = plane_side(c, drawn_depth.Load(int3(p + s, 0)), drawn_depth.Load(int3(p + 2 * s, 0)));
+        float2 b = l.y < r.y ? float2(-l.x, l.y) : r;
+        if (b.y > 0.25 * abs(b.x) + 1e-5 * c)
+            return true;
+        g[k] = b.x;
+    }
+    // the plane's normal in view space: n.(X, Y, 1) = c / z with X, Y the pixel's x / z, y / z
+    float2 ndc = float2(p.x + 0.5 - vp.x, vp.y - p.y - 0.5) / vp.zw * 2.0 + float2(-1.0, 1.0);
+    float2 ray = (ndc - proj.yw) / proj.xz;
+    float2 per = float2(2.0, -2.0) / (vp.zw * proj.xz);
+    float3 n = float3(g / per, 0.0);
+    n.z = c - dot(n.xy, ray);
+    return abs(rot0.y * n.x + rot1.y * n.y + rot2.y * n.z) < 0.6 * length(n);
+}
+
+// How much of a puff's pixel is hidden: by what is drawn there; and for the part of the card
+// near the ground and under it, which shows over the ground in front, by what is drawn over it in the
+// same column where the card is FOOT over the ground.
+float hidden_by_wall(float2 at, float z, float ground)
+{
+    float2 ndc = float2(at.x - vp.x, vp.y - at.y) / vp.zw * 2.0 + float2(-1.0, 1.0);
+    float2 e = (ndc - proj.yw) / proj.xz * z;
+    float over = rot0.y * e.x + rot1.y * e.y + rot2.y * z - ground;
+    if (over < FOOT && abs(rot1.y) > 0.3)
+        at.y -= (FOOT - over) / rot1.y * proj.z / z * 0.5 * vp.w;
+    int2 p = int2(clamp(at, vp.xy + 2.0, vp.xy + vp.zw - 3.0));
+    float c = drawn_depth.Load(int3(p, 0));
+    float nearer = z - offset.w / max(c, 1e-9);
+    if (nearer <= WALL_NEARER || (drawn_class.Load(int3(p, 0)).y & 0x80u))
+        return 0.0;
+    return stands_up(p) ? smoothstep(WALL_NEARER, WALL_HIDES, nearer) : smoothstep(400.0, 500.0, nearer);
+}
+
 float4 ps_main(PsIn i) : SV_Target
 {
     if (i.fade < 255 && !fade_draws(i.fade, uint2(i.pos.xy)))
@@ -291,6 +394,9 @@ float4 ps_main(PsIn i) : SV_Target
         float al = wa + wb;
         t = float4(al > 0.0 ? (a.rgb * wa + t.rgb * wb) / al : t.rgb, al);
     }
+    // a reflection of two pictures (FrameData::dynamic_env): the edge between them
+    else if (i.slice0 != i.slice)
+        t = lerp(tex.Sample(samp, float3(i.uv, i.slice0)), t, saturate(i.share));
     float4 c = i.color;
     if (m.flags & F_TEXTURED)
     {
@@ -299,9 +405,14 @@ float4 ps_main(PsIn i) : SV_Target
             discard;
         c = (m.flags & F_REPLACE) ? float4(t.rgb, t.a * c.a) : c * t;
     }
+    // white plaster in the sun keeps its picture: from 3/4 on it nears white, never beyond
+    if (m.flags & F_SUN)
+        c.rgb = min(c.rgb, 0.75) + 0.25 * (1.0 - exp(-4.0 * max(c.rgb - 0.75, 0.0)));
     // the overlays' depth pass: only their opaque texels (renderer.rs DRAW_OVERLAY_DEPTH)
     if (draw.z > 0.0 && c.a < draw.z)
         discard;
+    if ((m.flags & F_STAND) && draw.x > 0.5)
+        c.a *= 1.0 - hidden_by_wall(i.pos.xy, i.depth, i.ground);
     // fog: not on the sky, nor on blends that multiply by the frame buffer (the game turns
     // it off for them: its 2 x src x dst decals, the headlights' beams at night)
     if (clip.z > 0.5 && !(m.flags & (F_SKY | F_NOFOG)))

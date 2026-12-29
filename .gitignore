@@ -26,3 +26,9 @@ dist/
 
 # Agent worktrees (Claude Code)
 .claude/worktrees/
+
+# The game as it is played here (tools/game.ps1): program, settings, saves
+/game/
+
+# Python's compiled files
+__pycache__/

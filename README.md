@@ -3,6 +3,7 @@
 </p>
 
 <h3 align="center">The 1997 arcade rally classic, running natively on Windows 10 and 11</h3>
+<h4 align="center">30th Anniversary Edition: a new track, two new cars, new opponents</h4>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white" alt="Windows 10 | 11">
@@ -21,13 +22,39 @@
 
 ---
 
+## 30th Anniversary Edition
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=kAibEouj36I"><img src="assets/trailer.jpg" alt="Screamer Rally, 30th Anniversary: new track Rally Japan. Watch the trailer on YouTube" width="800"></a>
+  <br>
+  <a href="https://www.youtube.com/watch?v=kAibEouj36I"><b>&#9654; Watch the trailer</b></a>
+</p>
+
+Thirty years after 1997, the game has something new to race:
+
+* **Rally Japan, a brand new track**: Mount Fuji, cherry blossoms, red gates, an old wooden
+  village, a castle, a pagoda, a tunnel and a stretch of dirt, by day, at night and in fog.
+* **Two new cars**: the **Subaru Impreza** and the **Lancia Stratos**.
+* **New music**: "Shamisen Breakout", whose beat comes in with the GO!
+* **Smarter, faster opponents on all eight tracks**: they know every road and have practised it
+  with their own car. The drivers of 1997 are one setting away.
+* **A new opening**, and the scenery seen from further away on six of the original tracks.
+
+<p align="center">
+  <img src="assets/rally_japan_map.jpg" alt="Rally Japan seen from above" width="800">
+  <br>
+  <i>Rally Japan from above</i>
+</p>
+
+## The game
+
 **Screamer Rally** (Milestone, 1997) was one of the great arcade racers of the MS-DOS and
 3dfx era. This project brings it to modern Windows **without an emulator**: the game's own
 32-bit x86 code runs directly on your processor, while everything it expected from a 1997
 PC (DOS, the DOS/4GW extender, the BIOS, timers, the sound card, the CD drive and the 3dfx
-Voodoo card) is reimplemented natively. The physics, the AI, the tracks, the cars and the
-music are the original's, untouched; around them, a new renderer, widescreen, high frame
-rates, controllers with vibration, CRT shaders and an in-game settings menu.
+Voodoo card) is reimplemented natively. The physics, the tracks, the cars and the music are
+the original's, untouched; around them, a new renderer, widescreen, high frame rates,
+controllers with vibration, CRT shaders and an in-game settings menu.
 
 > [!IMPORTANT]
 > No game data is included. You need your own copy of the original game: an image of the
@@ -59,11 +86,22 @@ look stays the 1997 one: the same models, textures, colours and cameras.
 * **Correct overlaps** with a depth buffer, where the original sorted polygons and sometimes
   got it wrong.
 * **Less pop-in**: the scenery the game shows from any part of the track in view is drawn,
-  three times as far as the original.
+  three times as far as the original, and on six tracks more of it, chosen by hand.
 * **Faithful details**: car windows, stickers and number plates in the right order, the
   water's reflections, shadows, dust and tyre marks no longer cut by bumps.
 * **Camera collision**: the chase cameras stay in front of walls instead of cutting through them.
 * The original 3dfx Glide drawing is still one setting away.
+
+### Two new cars and a new track
+* The **Lancia Stratos** and the **Subaru Impreza**, made to the measures of the game's own
+  cars, with the same damage, dirt, reflections and lights.
+* **Rally Japan**, an eighth track, with its own records, by day, at night and in fog, in every
+  mode and in the last championship.
+* Six different cars in every race.
+* **The 30th anniversary's opening**: the demonstration race is on Rally Japan and follows the two new
+  cars, under the game's own logo with a "30th Anniversary Edition" below it.
+* **New opponents** on every track: they know the road and have practised it with their own car.
+  The drivers of 1997 are one setting away.
 
 ### Smooth and wide
 * **High frame rates**: the game keeps simulating at the 33 steps per second its physics
@@ -99,7 +137,8 @@ look stays the 1997 one: the same models, textures, colours and cameras.
   at once.
 * **Unlock all content** (tracks, championships, the bonus car) without touching your saves.
 * **Autopilot**: Tab hands your car to the game's own AI.
-* **CD music** played straight from the disc image, no drive needed, with its own volume.
+* **CD music** played straight from the disc image, no drive needed, with its own volume;
+  Rally Japan has a song of its own.
 * Sound effects mixed at the original 11 kHz or at full rate.
 * A first-run window that finds your game: point it at a folder and play.
 
@@ -181,9 +220,18 @@ headers; nothing in it is built or run):
 .\target\i686-pc-windows-msvc\release\srtool.exe crt-pack <ShaderGlass folder> target\i686-pc-windows-msvc\release\crt-shaders.pak crt
 ```
 
+Rally Japan is made at each start from the scene `tracks\rally_japan.srts` next to the
+executable; without that file the game has its seven tracks.
+
+**One folder to play from:** `powershell -ExecutionPolicy Bypass -File tools\game.ps1` builds
+the program with the developer's tools and puts it with everything it needs into `game\`, where
+its settings and saves stay when it is built again (the first time, `-Data FOLDER` starts it with a
+copy of an existing data folder: settings, saves, view distance edits). The track editor starts the same one
+([docs/06-track-editor.md](docs/06-track-editor.md)).
+
 **Packaging:** `powershell -ExecutionPolicy Bypass -File tools\package.ps1` builds the
-release and creates `dist\ScreamerRally-<version>.zip` with the program, the player guide,
-the licence, a notice and the CRT shader library (from `$env:SHADERGLASS` or
+release and creates `dist\ScreamerRally-<version>.zip` with the program, Rally Japan, the
+player guide, the licence, a notice and the CRT shader library (from `$env:SHADERGLASS` or
 `work\thirdparty\ShaderGlass`).
 
 <details>
@@ -210,7 +258,12 @@ PNG), `SR_TRACE_EVERY=N` (every Glide call of every N-th frame), `SR_STATE_TRACE
 `SR_INTERP=0|1`, `SR_DEPTH=0|1`, `SR_DETAIL=0|1`, `SR_PRECISE=0|1`, `SR_VISIBILITY=0|1`,
 `SR_CONDITION=0..3`, `SR_DRAW_DISTANCE=N`, `SR_SAMPLE=1` (sampling profiler),
 `SR_DUMP_WORLD=DIR` (the loaded world as OBJ), `SR_RUMBLE_LOG=FILE` (vibration),
-`SR_NO_LAUNCHER=1`. The topic documents in `docs/re/` describe the rest.
+`SR_WARP=1` (Direct3D on the processor instead of the graphics card), `SR_NO_LAUNCHER=1`,
+`SR_FRAME_LOG=FILE` (every shown frame: when, where on the track, what it cost),
+`SR_RACE_LOG=FILE` (every car at every step of a race: where it is, what it does, what it hits),
+`SR_TV_CAMERAS=1` (a race seen through the replay cameras),
+`SR_NO_PICTURE=1` (nothing is drawn: whole races several times faster than real time;
+`tools/perf/race.py`). The topic documents in `docs/re/` describe the rest.
 
 </details>
 
@@ -228,6 +281,9 @@ PNG), `SR_TRACE_EVERY=N` (every Glide call of every N-th frame), `SR_STATE_TRACE
 | `crates/sr-input` | XInput controllers: mapping, dead zones, curves, vibration |
 | `crates/sr-disc` | disc images (MDS/MDF, CUE/BIN, ISO), ISO 9660, the game's `.DAT` archives |
 | `crates/sr-le` | Linear Executable parser and relocator |
+| `crates/sr-track` | the track converter: a scene from Maya to the game's track files |
+| `cars`, `tracks` | the cars and the track made for this version, with the scripts that make their files (their 3D scenes and source pictures are not included) |
+| `tools/maya` | the track editor's Maya side: a live link with the running game |
 | `docs` | architecture, reverse-engineering notes, the player guide |
 
 ## Legal
@@ -236,7 +292,7 @@ This project contains **no part of the original game**: no game data and no exec
 runs the copy you provide and never modifies it.
 
 *Screamer Rally* and its logo are © 1997 Milestone / Virgin Interactive; this project is not
-affiliated with or endorsed by them.
+affiliated with or endorsed by them, nor by Subaru or Lancia. All trademarks belong to their owners.
 
 The code is released under the **GNU General Public License v3.0** ([LICENSE](LICENSE)). CRT
 emulation is a port of [ShaderGlass](https://github.com/mausimus/ShaderGlass) by mausimus

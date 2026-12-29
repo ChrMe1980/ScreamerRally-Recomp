@@ -1,0 +1,10 @@
+[package]
+name = "sr-track"
+description = "Track converter: a neutral scene (from Maya) to Screamer Rally's own track files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sr-disc.workspace = true
